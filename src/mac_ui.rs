@@ -32,6 +32,7 @@ const TAG_OUTPUT_DEVICE: isize = 11;
 const TAG_INPUT_DEVICE: isize = 13;
 const TAG_ALERTS_DEVICE: isize = 14;
 const TAG_MUTE: isize = 15;
+const TAG_FOLLOW_NEW: isize = 16;
 const TAG_QUIT: isize = 50;
 const TAG_UPDATE: isize = 51;
 const TAG_MANAGE_APPS: isize = 52;
@@ -64,6 +65,7 @@ struct Parts {
     output_percent: Retained<NSTextField>,
     output_devices: Retained<NSPopUpButton>,
     mute: Retained<NSButton>,
+    follow_new: Retained<NSButton>,
     balance_slider: Retained<NSSlider>,
     balance_value: Retained<NSTextField>,
     input_slider: Retained<NSSlider>,
@@ -155,6 +157,7 @@ impl Controller {
         let output_percent = percent_label(mtm);
         let output_devices = popup(mtm, TAG_OUTPUT_DEVICE, target);
         let mute = checkbox(mtm, "Mute", TAG_MUTE, target);
+        let follow_new = checkbox(mtm, "Follow new devices", TAG_FOLLOW_NEW, target);
         let balance_slider = slider(mtm, 0.0, 100.0, TAG_BALANCE, target);
         let balance_value = balance_label(mtm);
         let input_slider = slider(mtm, 0.0, 100.0, TAG_INPUT, target);
@@ -227,6 +230,10 @@ impl Controller {
                     view_box(output_devices.clone()),
                 ],
             ),
+            NSStackViewGravity::Top,
+        );
+        root.addView_inGravity(
+            &*row(mtm, vec![view_box(follow_new.clone())]),
             NSStackViewGravity::Top,
         );
         root.addView_inGravity(
@@ -384,6 +391,7 @@ impl Controller {
                 output_percent,
                 output_devices,
                 mute,
+                follow_new,
                 balance_slider,
                 balance_value,
                 input_slider,
@@ -503,6 +511,13 @@ impl Controller {
             self.manage_apps();
             return;
         }
+        if tag == TAG_FOLLOW_NEW {
+            self.ivars()
+                .engine
+                .borrow_mut()
+                .set_follow_new_output(value >= 0.5);
+            return;
+        }
         if tag == TAG_MUTE {
             let on = self.parts().mute.state() == 1;
             self.ivars().engine.borrow_mut().set_output_muted(on);
@@ -611,6 +626,9 @@ impl Controller {
         parts
             .mute
             .setState(if snapshot.output_muted { 1 } else { 0 });
+        parts
+            .follow_new
+            .setState(if snapshot.follow_new_output { 1 } else { 0 });
         fill_popup(
             &parts.output_devices,
             &snapshot.output_devices,

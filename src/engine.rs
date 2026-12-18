@@ -6,7 +6,7 @@
 //! A failed tap is not retried for a few seconds, so a permission denial cannot
 //! mute and unmute the app on every refresh.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use coreaudio::{AudioObject, Process, Scope, System};
@@ -15,7 +15,7 @@ use crate::apps::{TrackedApp, list_apps};
 use crate::audio::{self, system};
 use crate::chain::AppChain;
 use crate::eq::{BANDS, EqCurve, match_preset};
-use crate::model::{AppRow, Snapshot};
+use crate::model::{AppRow, DeviceInfo, Snapshot};
 use crate::store::{AppPref, Store};
 
 struct Running {
@@ -37,6 +37,10 @@ pub struct Engine {
     last_refresh: Instant,
     dirty: bool,
     error: Option<String>,
+    /// `None` until the first device list is seen, so startup is not a new device.
+    known_outputs: Option<BTreeSet<String>>,
+    followed_uid: Option<String>,
+    restore_uid: Option<String>,
 }
 
 impl Engine {
@@ -53,6 +57,9 @@ impl Engine {
             last_refresh: Instant::now() - Duration::from_secs(10),
             dirty: false,
             error: None,
+            known_outputs: None,
+            followed_uid: None,
+            restore_uid: None,
         };
         engine.refresh();
         engine
@@ -72,6 +79,7 @@ impl Engine {
         self.last_refresh = Instant::now();
         self.apps = list_apps(&self.system);
         self.remember_playing();
+        self.adopt_new_output();
         self.reconcile();
         self.publish();
         if self.dirty {
@@ -119,7 +127,20 @@ impl Engine {
         self.note_status();
     }
 
+    pub fn set_follow_new_output(&mut self, on: bool) {
+        self.store.set_follow_new_output(on);
+        self.dirty = true;
+        let devices = audio::output_devices(&self.system);
+        self.known_outputs = Some(devices.into_iter().map(|device| device.uid).collect());
+        self.publish();
+    }
+
     pub fn set_output_device(&mut self, id: u32) {
+        let uid = audio::device_uid(id);
+        if self.followed_uid.as_ref() != uid.as_ref() {
+            self.followed_uid = None;
+            self.restore_uid = None;
+        }
         if let Err(err) = audio::set_default_device(&self.system, Scope::Output, id) {
             self.error = Some(err);
             return;
@@ -323,6 +344,53 @@ impl Engine {
         pref.has_own_processing() || (app.playing && shaped)
     }
 
+    fn adopt_new_output(&mut self) {
+        let devices = audio::output_devices(&self.system);
+        let present: BTreeSet<String> = devices.iter().map(|device| device.uid.clone()).collect();
+        let Some(known) = self.known_outputs.clone() else {
+            self.known_outputs = Some(present);
+            return;
+        };
+        if let Some(followed) = self.followed_uid.clone() {
+            let current =
+                audio::default_device(&self.system, Scope::Output).and_then(audio::device_uid);
+            if present.contains(&followed) && current.as_deref() != Some(followed.as_str()) {
+                self.followed_uid = None;
+                self.restore_uid = None;
+            } else if !present.contains(&followed) {
+                if let Some(restore) = self.restore_uid.clone() {
+                    if let Some(device) = devices.iter().find(|device| device.uid == restore) {
+                        if let Err(err) =
+                            audio::set_default_device(&self.system, Scope::Output, device.id)
+                        {
+                            self.error = Some(err);
+                        }
+                    }
+                }
+                self.followed_uid = None;
+                self.restore_uid = None;
+            }
+        }
+        if self.store.follows_new_output() {
+            if let Some(device) = added_output(&known, &devices) {
+                let current =
+                    audio::default_device(&self.system, Scope::Output).and_then(audio::device_uid);
+                if current.as_deref() != Some(device.uid.as_str()) {
+                    self.restore_uid = current;
+                    self.followed_uid = Some(device.uid.clone());
+                    if let Err(err) =
+                        audio::set_default_device(&self.system, Scope::Output, device.id)
+                    {
+                        self.error = Some(err);
+                        self.followed_uid = None;
+                        self.restore_uid = None;
+                    }
+                }
+            }
+        }
+        self.known_outputs = Some(present);
+    }
+
     fn remember_playing(&mut self) {
         let playing: Vec<_> = self
             .apps
@@ -502,6 +570,7 @@ impl Engine {
             status: String::new(),
             general_preset: self.store.general().preset.clone(),
             general_bands: self.store.general().bands,
+            follow_new_output: self.store.follows_new_output(),
         };
         self.note_status();
     }
@@ -545,7 +614,37 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::listed_or_tapped;
+    use super::{added_output, listed_or_tapped};
+    use crate::model::DeviceInfo;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn only_a_device_missing_from_the_known_set_is_new() {
+        let known = BTreeSet::from(["speakers".to_string()]);
+        let devices = vec![
+            DeviceInfo {
+                id: 1,
+                uid: "speakers".to_string(),
+                name: "Speakers".to_string(),
+            },
+            DeviceInfo {
+                id: 2,
+                uid: "headphones".to_string(),
+                name: "Headphones".to_string(),
+            },
+        ];
+        assert_eq!(
+            added_output(&known, &devices).map(|device| device.uid.as_str()),
+            Some("headphones")
+        );
+        assert!(
+            added_output(
+                &BTreeSet::from(["speakers".to_string(), "headphones".to_string()]),
+                &devices
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn silent_daemons_stay_out_of_the_list_and_untapped() {
@@ -574,6 +673,10 @@ mod tests {
         assert!(list);
         assert!(tap);
     }
+}
+
+fn added_output<'a>(known: &BTreeSet<String>, devices: &'a [DeviceInfo]) -> Option<&'a DeviceInfo> {
+    devices.iter().find(|device| !known.contains(&device.uid))
 }
 
 fn listed_or_tapped(

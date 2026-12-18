@@ -83,6 +83,9 @@ pub struct Store {
     apps: BTreeMap<String, AppPref>,
     #[serde(default)]
     general: EqCurve,
+    /// When set, a newly connected output device becomes the system output.
+    #[serde(default)]
+    follow_new_output: bool,
     /// Apps that have played, kept until they are removed or uninstalled.
     #[serde(default)]
     remembered: BTreeMap<String, RememberedApp>,
@@ -102,6 +105,15 @@ impl Store {
 
     pub fn set_general(&mut self, eq: EqCurve) {
         self.general = eq;
+        self.save();
+    }
+
+    pub fn follows_new_output(&self) -> bool {
+        self.follow_new_output
+    }
+
+    pub fn set_follow_new_output(&mut self, on: bool) {
+        self.follow_new_output = on;
         self.save();
     }
 
