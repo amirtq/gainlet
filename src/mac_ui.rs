@@ -162,11 +162,12 @@ impl Controller {
         root.setAlignment(NSLayoutAttribute::Leading);
         root.setSpacing(8.0);
         root.setDistribution(NSStackViewDistribution::GravityAreas);
+        let margin = 20.0;
         root.setEdgeInsets(NSEdgeInsets {
-            top: 20.0,
-            left: 20.0,
-            bottom: 20.0,
-            right: 20.0,
+            top: margin,
+            left: margin,
+            bottom: margin,
+            right: margin,
         });
         root.setContentHuggingPriority_forOrientation(
             NSLayoutPriorityRequired,
@@ -180,17 +181,23 @@ impl Controller {
         let status = secondary_label(mtm, "");
         let update_button = push_button(mtm, "Check for Updates", TAG_UPDATE, target);
         let quit = push_button(mtm, "Quit", TAG_QUIT, target);
-        root.addView_inGravity(
-            &*row(
-                mtm,
-                vec![
-                    stretch(status.clone()),
-                    view_box(update_button.clone()),
-                    view_box(quit),
-                ],
-            ),
-            NSStackViewGravity::Top,
+        let header = row(
+            mtm,
+            vec![
+                stretch(status.clone()),
+                view_box(update_button.clone()),
+                view_box(quit),
+            ],
         );
+        header.setContentHuggingPriority_forOrientation(
+            1.0,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
+        root.addView_inGravity(&*header, NSStackViewGravity::Top);
+        header
+            .widthAnchor()
+            .constraintEqualToAnchor_constant(&root.widthAnchor(), -(margin * 2.0))
+            .setActive(true);
         root.addView_inGravity(&*heading(mtm, "System"), NSStackViewGravity::Top);
         root.addView_inGravity(
             &*row(
