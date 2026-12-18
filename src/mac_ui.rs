@@ -1,0 +1,847 @@
+//! Native AppKit window. Controls, type, and accent color come from macOS.
+
+use std::cell::{Cell, OnceCell, RefCell};
+
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor, NSControl,
+    NSEvent, NSFont, NSLayoutAttribute, NSLayoutConstraintOrientation, NSLayoutPriorityDefaultLow,
+    NSLayoutPriorityRequired, NSPopUpButton, NSScreen, NSScrollView, NSSlider, NSStackView,
+    NSStackViewDistribution, NSTextAlignment, NSTextField, NSUserInterfaceLayoutOrientation,
+    NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+};
+use objc2_foundation::{
+    MainThreadMarker, NSEdgeInsets, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    NSTimer, ns_string,
+};
+
+use crate::menu_bar::MenuBar;
+use crate::model::{DeviceInfo, Snapshot};
+use crate::update::{UpdateState, Updater, VERSION};
+
+const TAG_OUTPUT: isize = 1;
+const TAG_BALANCE: isize = 2;
+const TAG_INPUT: isize = 3;
+const TAG_ALERTS: isize = 4;
+const TAG_OUTPUT_DEVICE: isize = 11;
+const TAG_INPUT_DEVICE: isize = 13;
+const TAG_ALERTS_DEVICE: isize = 14;
+const TAG_MUTE: isize = 15;
+const TAG_QUIT: isize = 50;
+const TAG_UPDATE: isize = 51;
+const TAG_APP_GAIN: isize = 1000;
+const TAG_APP_REDIRECT: isize = 2000;
+const TAG_APP_FAVORITE: isize = 3000;
+
+#[allow(dead_code)]
+struct AppRowUi {
+    key: String,
+    star: Retained<NSButton>,
+    dot: Retained<NSTextField>,
+    slider: Retained<NSSlider>,
+    percent: Retained<NSTextField>,
+    redirect: Retained<NSPopUpButton>,
+    row: Retained<NSStackView>,
+}
+
+struct Parts {
+    output_slider: Retained<NSSlider>,
+    output_percent: Retained<NSTextField>,
+    output_devices: Retained<NSPopUpButton>,
+    mute: Retained<NSButton>,
+    balance_slider: Retained<NSSlider>,
+    balance_value: Retained<NSTextField>,
+    input_slider: Retained<NSSlider>,
+    input_percent: Retained<NSTextField>,
+    input_devices: Retained<NSPopUpButton>,
+    alerts_slider: Retained<NSSlider>,
+    alerts_percent: Retained<NSTextField>,
+    alerts_devices: Retained<NSPopUpButton>,
+    apps: Retained<NSStackView>,
+    status: Retained<NSTextField>,
+    update_button: Retained<NSButton>,
+    window: Retained<NSWindow>,
+}
+
+struct Ivars {
+    engine: RefCell<crate::engine::Engine>,
+    updater: RefCell<Updater>,
+    menu: RefCell<Option<MenuBar>>,
+    suppress: Cell<bool>,
+    quitting: Cell<bool>,
+    parts: OnceCell<Parts>,
+    rows: RefCell<Vec<AppRowUi>>,
+}
+
+define_class!(
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Ivars]
+    struct Controller;
+
+    unsafe impl NSObjectProtocol for Controller {}
+
+    unsafe impl NSWindowDelegate for Controller {
+        #[unsafe(method(windowShouldClose:))]
+        fn windowShouldClose(&self, _sender: &NSWindow) -> bool {
+            if self.ivars().quitting.get() {
+                true
+            } else {
+                self.parts().window.orderOut(None);
+                false
+            }
+        }
+    }
+
+    impl Controller {
+        #[unsafe(method(tick:))]
+        fn tick(&self, _timer: Option<&NSTimer>) {
+            self.on_tick();
+        }
+
+        #[unsafe(method(controlChanged:))]
+        fn control_changed(&self, sender: &NSControl) {
+            if self.ivars().suppress.get() {
+                return;
+            }
+            let tag = sender.tag();
+            let value = if is_popup_tag(tag) {
+                let index: isize = unsafe { msg_send![sender, indexOfSelectedItem] };
+                index as f64
+            } else {
+                sender.doubleValue()
+            };
+            self.on_control(tag, value);
+        }
+    }
+);
+
+impl Controller {
+    fn new(mtm: MainThreadMarker, menu: MenuBar) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Ivars {
+            engine: RefCell::new(crate::engine::Engine::new()),
+            updater: RefCell::new(Updater::new()),
+            menu: RefCell::new(Some(menu)),
+            suppress: Cell::new(false),
+            quitting: Cell::new(false),
+            parts: OnceCell::new(),
+            rows: RefCell::new(Vec::new()),
+        });
+        let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+        this.build(mtm);
+        this
+    }
+
+    fn build(&self, mtm: MainThreadMarker) {
+        let target: &AnyObject = self;
+        let output_slider = slider(mtm, 0.0, 100.0, TAG_OUTPUT, target);
+        let output_percent = percent_label(mtm);
+        let output_devices = popup(mtm, TAG_OUTPUT_DEVICE, target);
+        let mute = checkbox(mtm, "Mute", TAG_MUTE, target);
+        let balance_slider = slider(mtm, 0.0, 100.0, TAG_BALANCE, target);
+        let balance_value = percent_label(mtm);
+        let input_slider = slider(mtm, 0.0, 100.0, TAG_INPUT, target);
+        let input_percent = percent_label(mtm);
+        let input_devices = popup(mtm, TAG_INPUT_DEVICE, target);
+        let alerts_slider = slider(mtm, 0.0, 100.0, TAG_ALERTS, target);
+        let alerts_percent = percent_label(mtm);
+        let alerts_devices = popup(mtm, TAG_ALERTS_DEVICE, target);
+        let apps =
+            NSStackView::stackViewWithViews(&objc2_foundation::NSArray::from_slice(&[]), mtm);
+        apps.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+        apps.setAlignment(NSLayoutAttribute::Leading);
+        apps.setSpacing(2.0);
+        apps.setDistribution(NSStackViewDistribution::Fill);
+
+        let root =
+            NSStackView::stackViewWithViews(&objc2_foundation::NSArray::from_slice(&[]), mtm);
+        root.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+        root.setAlignment(NSLayoutAttribute::Leading);
+        root.setSpacing(8.0);
+        root.setDistribution(NSStackViewDistribution::Fill);
+        root.setEdgeInsets(NSEdgeInsets {
+            top: 16.0,
+            left: 20.0,
+            bottom: 16.0,
+            right: 20.0,
+        });
+
+        let status = secondary_label(mtm, "");
+        let update_button = push_button(mtm, "Update", TAG_UPDATE, target);
+        update_button.setHidden(true);
+        let quit = push_button(mtm, "Quit", TAG_QUIT, target);
+        root.addArrangedSubview(&*row(
+            mtm,
+            vec![
+                stretch(status.clone()),
+                view_box(update_button.clone()),
+                view_box(quit),
+            ],
+        ));
+        root.addArrangedSubview(&*heading(mtm, "System"));
+        root.addArrangedSubview(&*row(
+            mtm,
+            vec![
+                as_view(label_box(mtm, "Output")),
+                view_box(output_slider.clone()),
+                view_box(output_percent.clone()),
+                view_box(mute.clone()),
+                view_box(output_devices.clone()),
+            ],
+        ));
+        root.addArrangedSubview(&*row(
+            mtm,
+            vec![
+                as_view(label_box(mtm, "Balance")),
+                as_view(fixed_label(mtm, "L")),
+                view_box(balance_slider.clone()),
+                as_view(fixed_label(mtm, "R")),
+                view_box(balance_value.clone()),
+            ],
+        ));
+        root.addArrangedSubview(&*row(
+            mtm,
+            vec![
+                as_view(label_box(mtm, "Input")),
+                view_box(input_slider.clone()),
+                view_box(input_percent.clone()),
+                view_box(input_devices.clone()),
+            ],
+        ));
+        root.addArrangedSubview(&*row(
+            mtm,
+            vec![
+                as_view(label_box(mtm, "Alerts")),
+                view_box(alerts_slider.clone()),
+                view_box(alerts_percent.clone()),
+                view_box(alerts_devices.clone()),
+            ],
+        ));
+        root.addArrangedSubview(&*heading(mtm, "Applications"));
+        root.addArrangedSubview(&*apps);
+
+        let footnote = secondary_label(mtm, &format!("Gainlet {VERSION}"));
+        root.addArrangedSubview(&*footnote);
+
+        let scroll: Retained<NSScrollView> =
+            unsafe { msg_send![NSScrollView::alloc(mtm), initWithFrame: NSRect::ZERO] };
+        scroll.setHasVerticalScroller(true);
+        scroll.setDrawsBackground(false);
+        scroll.setAutohidesScrollers(true);
+        scroll.setDocumentView(Some(&*root));
+        unsafe {
+            let _: () = msg_send![&*root, setTranslatesAutoresizingMaskIntoConstraints: false];
+        }
+        root.widthAnchor()
+            .constraintEqualToAnchor(&scroll.contentView().widthAnchor())
+            .setActive(true);
+
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(740.0, 560.0)),
+                NSWindowStyleMask::Titled
+                    | NSWindowStyleMask::Closable
+                    | NSWindowStyleMask::Miniaturizable
+                    | NSWindowStyleMask::Resizable,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        unsafe { window.setReleasedWhenClosed(false) };
+        window.setTitle(ns_string!("Gainlet"));
+        window.setDelegate(Some(ProtocolObject::from_ref(self)));
+        let content = window.contentView().expect("window content");
+        scroll.setFrame(content.bounds());
+        scroll.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        content.addSubview(&scroll);
+        window.center();
+
+        self.ivars()
+            .parts
+            .set(Parts {
+                output_slider,
+                output_percent,
+                output_devices,
+                mute,
+                balance_slider,
+                balance_value,
+                input_slider,
+                input_percent,
+                input_devices,
+                alerts_slider,
+                alerts_percent,
+                alerts_devices,
+                apps,
+                status,
+                update_button,
+                window,
+            })
+            .ok();
+
+        unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                0.4,
+                self,
+                sel!(tick:),
+                None,
+                true,
+            );
+        }
+        self.sync();
+        self.show();
+    }
+
+    fn parts(&self) -> &Parts {
+        self.ivars().parts.get().expect("ui is built")
+    }
+
+    fn show(&self) {
+        let window = &self.parts().window;
+        if let Some(menu) = self.ivars().menu.borrow().as_ref() {
+            if let Some((x, top)) = menu.panel_origin(window.frame().size.width as f32) {
+                let screen = window.screen().or_else(|| NSScreen::mainScreen(self.mtm()));
+                if let Some(screen) = screen {
+                    let y =
+                        screen.frame().size.height - f64::from(top) - window.frame().size.height;
+                    window.setFrameOrigin(NSPoint::new(f64::from(x), y));
+                }
+            }
+        }
+        window.makeKeyAndOrderFront(None);
+        NSApplication::sharedApplication(self.mtm()).activate();
+    }
+
+    fn on_tick(&self) {
+        self.ivars().engine.borrow_mut().refresh_if_due();
+        let install = {
+            let mut updater = self.ivars().updater.borrow_mut();
+            updater.poll();
+            if updater.ready() {
+                updater.begin_install().ok()
+            } else {
+                None
+            }
+        };
+        if install.is_some() {
+            self.ivars().quitting.set(true);
+            NSApplication::sharedApplication(self.mtm()).terminate(None);
+            return;
+        }
+        let clicked = self
+            .ivars()
+            .menu
+            .borrow()
+            .as_ref()
+            .is_some_and(|menu| menu.take_click());
+        if clicked {
+            let window = &self.parts().window;
+            if window.isVisible() {
+                window.orderOut(None);
+            } else {
+                self.show();
+            }
+        }
+        self.sync();
+    }
+
+    fn on_control(&self, tag: isize, value: f64) {
+        if tag == TAG_QUIT {
+            self.ivars().quitting.set(true);
+            NSApplication::sharedApplication(self.mtm()).terminate(None);
+            return;
+        }
+        if tag == TAG_UPDATE {
+            self.ivars().updater.borrow_mut().start_download();
+            return;
+        }
+        if tag == TAG_MUTE {
+            let on = self.parts().mute.state() == 1;
+            self.ivars().engine.borrow_mut().set_output_muted(on);
+            return;
+        }
+        let mut engine = self.ivars().engine.borrow_mut();
+        match tag {
+            TAG_OUTPUT => engine.set_output_volume((value / 100.0) as f32),
+            TAG_BALANCE => engine.set_balance((value / 100.0) as f32),
+            TAG_INPUT => engine.set_input_volume((value / 100.0) as f32),
+            TAG_ALERTS => engine.set_effects_volume((value / 100.0) as f32),
+            TAG_OUTPUT_DEVICE => {
+                if let Some(id) = device_id(&engine.snapshot().output_devices, value as isize) {
+                    engine.set_output_device(id);
+                }
+            }
+            TAG_INPUT_DEVICE => {
+                if let Some(id) = device_id(&engine.snapshot().input_devices, value as isize) {
+                    engine.set_input_device(id);
+                }
+            }
+            TAG_ALERTS_DEVICE => {
+                if let Some(id) = device_id(&engine.snapshot().effects_devices, value as isize) {
+                    engine.set_effects_device(id);
+                }
+            }
+            tag if (TAG_APP_GAIN..TAG_APP_REDIRECT).contains(&tag) => {
+                let index = (tag - TAG_APP_GAIN) as usize;
+                if let Some(key) = engine.snapshot().apps.get(index).map(|app| app.key.clone()) {
+                    engine.set_app_gain(&key, (value / 100.0) as f32);
+                }
+            }
+            tag if (TAG_APP_REDIRECT..TAG_APP_FAVORITE).contains(&tag) => {
+                let index = (tag - TAG_APP_REDIRECT) as usize;
+                let choice = value as usize;
+                if let Some(key) = engine.snapshot().apps.get(index).map(|app| app.key.clone()) {
+                    let redirect = if choice == 0 {
+                        None
+                    } else {
+                        engine
+                            .snapshot()
+                            .output_devices
+                            .get(choice - 1)
+                            .map(|device| device.uid.clone())
+                    };
+                    engine.set_app_redirect(&key, redirect);
+                }
+            }
+            tag if tag >= TAG_APP_FAVORITE => {
+                let index = (tag - TAG_APP_FAVORITE) as usize;
+                if let Some(app) = engine.snapshot().apps.get(index) {
+                    let key = app.key.clone();
+                    let favorite = !app.favorite;
+                    engine.set_favorite(&key, favorite);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn sync(&self) {
+        let snapshot = self.ivars().engine.borrow().snapshot().clone();
+        let dragging = NSEvent::pressedMouseButtons() != 0;
+        let parts = self.parts();
+        self.ivars().suppress.set(true);
+        set_slider(
+            &parts.output_slider,
+            snapshot.output_volume * 100.0,
+            dragging,
+        );
+        set_text(
+            &parts.output_percent,
+            &format!("{:.0}%", snapshot.output_volume * 100.0),
+        );
+        parts
+            .mute
+            .setState(if snapshot.output_muted { 1 } else { 0 });
+        fill_popup(
+            &parts.output_devices,
+            &snapshot.output_devices,
+            snapshot.output_device,
+            dragging,
+        );
+        if snapshot.balance_supported {
+            set_slider(&parts.balance_slider, snapshot.balance * 100.0, dragging);
+            set_text(&parts.balance_value, &balance_text(snapshot.balance));
+            parts.balance_slider.setHidden(false);
+        }
+        if let Some(volume) = snapshot.input_volume {
+            set_enabled(&parts.input_slider, true);
+            set_slider(&parts.input_slider, volume * 100.0, dragging);
+            set_text(&parts.input_percent, &format!("{:.0}%", volume * 100.0));
+        } else {
+            set_enabled(&parts.input_slider, false);
+            set_text(&parts.input_percent, "—");
+        }
+        fill_popup(
+            &parts.input_devices,
+            &snapshot.input_devices,
+            snapshot.input_device,
+            dragging,
+        );
+        set_slider(
+            &parts.alerts_slider,
+            snapshot.effects_volume * 100.0,
+            dragging,
+        );
+        set_text(
+            &parts.alerts_percent,
+            &format!("{:.0}%", snapshot.effects_volume * 100.0),
+        );
+        fill_popup(
+            &parts.alerts_devices,
+            &snapshot.effects_devices,
+            snapshot.effects_device,
+            dragging,
+        );
+        set_text(&parts.status, &snapshot.status);
+        self.sync_update();
+        self.sync_apps(&snapshot, dragging);
+        self.ivars().suppress.set(false);
+    }
+
+    fn sync_update(&self) {
+        let updater = self.ivars().updater.borrow();
+        let button = &self.parts().update_button;
+        match updater.state() {
+            UpdateState::Available(release) => {
+                button.setTitle(&NSString::from_str(&format!("Update {}", release.version)));
+                button.setHidden(false);
+                set_enabled(button, true);
+            }
+            UpdateState::Downloading(_) => {
+                button.setTitle(ns_string!("Downloading…"));
+                button.setHidden(false);
+                set_enabled(button, false);
+            }
+            UpdateState::Failed { .. } => {
+                button.setTitle(ns_string!("Retry Update"));
+                button.setHidden(false);
+                set_enabled(button, true);
+            }
+            UpdateState::Idle => button.setHidden(true),
+        }
+    }
+
+    fn sync_apps(&self, snapshot: &Snapshot, dragging: bool) {
+        let keys: Vec<_> = snapshot.apps.iter().map(|app| app.key.clone()).collect();
+        let same = self
+            .ivars()
+            .rows
+            .borrow()
+            .iter()
+            .map(|row| row.key.clone())
+            .eq(keys.iter().cloned());
+        if !same {
+            self.rebuild_apps(snapshot);
+        }
+        for (index, app) in snapshot.apps.iter().enumerate() {
+            let rows = self.ivars().rows.borrow();
+            let Some(row) = rows.get(index) else {
+                continue;
+            };
+            row.star.setTitle(&NSString::from_str(if app.favorite {
+                "★"
+            } else {
+                "☆"
+            }));
+            set_text(&row.dot, if app.playing { "●" } else { "○" });
+            let playing = NSColor::controlAccentColor();
+            let idle = NSColor::tertiaryLabelColor();
+            row.dot
+                .setTextColor(Some(if app.playing { &playing } else { &idle }));
+            set_slider(&row.slider, app.gain * 100.0, dragging);
+            set_text(&row.percent, &format!("{:.0}%", app.gain * 100.0));
+            if !dragging {
+                let index = redirect_index(&snapshot.output_devices, app.redirect.as_deref());
+                if row.redirect.indexOfSelectedItem() != index {
+                    row.redirect.selectItemAtIndex(index);
+                }
+            }
+        }
+    }
+
+    fn rebuild_apps(&self, snapshot: &Snapshot) {
+        let parts = self.parts();
+        let existing = parts.apps.arrangedSubviews();
+        for index in 0..existing.count() {
+            let view = existing.objectAtIndex(index);
+            parts.apps.removeArrangedSubview(&view);
+            view.removeFromSuperview();
+        }
+        let mtm = self.mtm();
+        let target: &AnyObject = self;
+        let mut rows = Vec::new();
+        for (index, app) in snapshot.apps.iter().enumerate() {
+            let star = push_button(
+                mtm,
+                if app.favorite { "★" } else { "☆" },
+                TAG_APP_FAVORITE + index as isize,
+                target,
+            );
+            star.setBordered(false);
+            let dot = fixed_label(mtm, if app.playing { "●" } else { "○" });
+            let name = body_label(mtm, &app.name);
+            pin_width(&name, 130.0);
+            let slider = slider(mtm, 0.0, 150.0, TAG_APP_GAIN + index as isize, target);
+            let percent = percent_label(mtm);
+            let redirect = popup(mtm, TAG_APP_REDIRECT + index as isize, target);
+            fill_redirect(&redirect, &snapshot.output_devices, app.redirect.as_deref());
+            let line = row(
+                mtm,
+                vec![
+                    view_box(star.clone()),
+                    view_box(dot.clone()),
+                    view_box(name),
+                    view_box(slider.clone()),
+                    view_box(percent.clone()),
+                    view_box(redirect.clone()),
+                ],
+            );
+            parts.apps.addArrangedSubview(&*line);
+            rows.push(AppRowUi {
+                key: app.key.clone(),
+                star,
+                dot,
+                slider,
+                percent,
+                redirect,
+                row: line,
+            });
+        }
+        if snapshot.apps.is_empty() {
+            let empty = secondary_label(mtm, "Apps show up here after they play audio.");
+            parts.apps.addArrangedSubview(&*empty);
+        }
+        *self.ivars().rows.borrow_mut() = rows;
+    }
+}
+
+pub struct Session {
+    _controller: Retained<Controller>,
+}
+
+pub fn start(mtm: MainThreadMarker, menu: MenuBar) -> Session {
+    Session {
+        _controller: Controller::new(mtm, menu),
+    }
+}
+
+fn slider(
+    mtm: MainThreadMarker,
+    min: f64,
+    max: f64,
+    tag: isize,
+    target: &AnyObject,
+) -> Retained<NSSlider> {
+    let slider: Retained<NSSlider> =
+        unsafe { msg_send![NSSlider::alloc(mtm), initWithFrame: NSRect::ZERO] };
+    slider.setMinValue(min);
+    slider.setMaxValue(max);
+    wire(&slider, tag, target);
+    unsafe {
+        let _: () = msg_send![&*slider, setContinuous: true];
+    }
+    slider.setContentHuggingPriority_forOrientation(
+        NSLayoutPriorityDefaultLow,
+        NSLayoutConstraintOrientation::Horizontal,
+    );
+    slider
+}
+
+fn popup(mtm: MainThreadMarker, tag: isize, target: &AnyObject) -> Retained<NSPopUpButton> {
+    let popup =
+        NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, false);
+    wire(&popup, tag, target);
+    pin_width(&popup, 220.0);
+    popup
+}
+
+fn checkbox(
+    mtm: MainThreadMarker,
+    title: &str,
+    tag: isize,
+    target: &AnyObject,
+) -> Retained<NSButton> {
+    let button = unsafe {
+        NSButton::checkboxWithTitle_target_action(
+            &NSString::from_str(title),
+            Some(target),
+            Some(sel!(controlChanged:)),
+            mtm,
+        )
+    };
+    button.setTag(tag);
+    button
+}
+
+fn push_button(
+    mtm: MainThreadMarker,
+    title: &str,
+    tag: isize,
+    target: &AnyObject,
+) -> Retained<NSButton> {
+    let button = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            &NSString::from_str(title),
+            Some(target),
+            Some(sel!(controlChanged:)),
+            mtm,
+        )
+    };
+    button.setTag(tag);
+    button
+}
+
+fn wire(control: &NSControl, tag: isize, target: &AnyObject) {
+    control.setTag(tag);
+    unsafe {
+        let _: () = msg_send![control, setTarget: target];
+        let _: () = msg_send![control, setAction: sel!(controlChanged:)];
+    }
+}
+
+fn heading(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
+    let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    unsafe {
+        let _: () = msg_send![&*label, setFont: &*NSFont::boldSystemFontOfSize(13.0)];
+    }
+    label.setTextColor(Some(&NSColor::labelColor()));
+    label
+}
+
+fn body_label(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
+    let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    label.setTextColor(Some(&NSColor::labelColor()));
+    label
+}
+
+fn secondary_label(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
+    let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    label
+}
+
+fn fixed_label(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
+    let label = secondary_label(mtm, text);
+    pin_width(&label, 16.0);
+    label
+}
+
+fn label_box(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
+    let label = body_label(mtm, text);
+    pin_width(&label, 72.0);
+    label
+}
+
+fn percent_label(mtm: MainThreadMarker) -> Retained<NSTextField> {
+    let label = secondary_label(mtm, "");
+    unsafe {
+        let _: () = msg_send![&*label, setAlignment: NSTextAlignment::Right];
+    }
+    pin_width(&label, 48.0);
+    label
+}
+
+fn row(mtm: MainThreadMarker, views: Vec<Retained<NSView>>) -> Retained<NSStackView> {
+    let refs: Vec<&NSView> = views.iter().map(|view| &**view).collect();
+    let stack = NSStackView::stackViewWithViews(&objc2_foundation::NSArray::from_slice(&refs), mtm);
+    stack.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+    stack.setAlignment(NSLayoutAttribute::CenterY);
+    stack.setSpacing(8.0);
+    stack.setDistribution(NSStackViewDistribution::Fill);
+    stack
+}
+
+fn as_view<T: objc2::Message>(view: Retained<T>) -> Retained<NSView> {
+    unsafe { Retained::cast_unchecked(view) }
+}
+
+fn view_box<T: objc2::Message>(view: Retained<T>) -> Retained<NSView> {
+    as_view(view)
+}
+
+fn stretch(label: Retained<NSTextField>) -> Retained<NSView> {
+    label.setContentHuggingPriority_forOrientation(
+        NSLayoutPriorityDefaultLow,
+        NSLayoutConstraintOrientation::Horizontal,
+    );
+    view_box(label)
+}
+
+fn pin_width(view: &NSView, width: f64) {
+    view.widthAnchor()
+        .constraintEqualToConstant(width)
+        .setActive(true);
+    view.setContentHuggingPriority_forOrientation(
+        NSLayoutPriorityRequired,
+        NSLayoutConstraintOrientation::Horizontal,
+    );
+}
+
+fn set_text(label: &NSTextField, text: &str) {
+    label.setStringValue(&NSString::from_str(text));
+}
+
+fn set_slider(slider: &NSSlider, value: f32, dragging: bool) {
+    if dragging {
+        return;
+    }
+    slider.setDoubleValue(f64::from(value));
+}
+
+fn set_enabled(control: &NSControl, enabled: bool) {
+    control.setEnabled(enabled);
+}
+
+fn fill_popup(button: &NSPopUpButton, devices: &[DeviceInfo], selected: u32, dragging: bool) {
+    if dragging {
+        return;
+    }
+    let titles: Vec<_> = devices.iter().map(|device| device.name.clone()).collect();
+    let current = (0..button.numberOfItems())
+        .map(|index| button.itemTitleAtIndex(index).to_string())
+        .collect::<Vec<_>>();
+    if current != titles {
+        button.removeAllItems();
+        for title in &titles {
+            button.addItemWithTitle(&NSString::from_str(title));
+        }
+    }
+    if let Some(index) = devices.iter().position(|device| device.id == selected) {
+        if button.indexOfSelectedItem() != index as isize {
+            button.selectItemAtIndex(index as isize);
+        }
+    }
+}
+
+fn fill_redirect(button: &NSPopUpButton, devices: &[DeviceInfo], selected: Option<&str>) {
+    button.removeAllItems();
+    button.addItemWithTitle(ns_string!("No Redirect"));
+    for device in devices {
+        button.addItemWithTitle(&NSString::from_str(&device.name));
+    }
+    button.selectItemAtIndex(redirect_index(devices, selected));
+}
+
+fn redirect_index(devices: &[DeviceInfo], selected: Option<&str>) -> isize {
+    match selected {
+        Some(uid) => devices
+            .iter()
+            .position(|device| device.uid == uid)
+            .map(|index| index as isize + 1)
+            .unwrap_or(0),
+        None => 0,
+    }
+}
+
+fn is_popup_tag(tag: isize) -> bool {
+    matches!(
+        tag,
+        TAG_OUTPUT_DEVICE | TAG_INPUT_DEVICE | TAG_ALERTS_DEVICE
+    ) || (TAG_APP_REDIRECT..TAG_APP_FAVORITE).contains(&tag)
+}
+
+fn device_id(devices: &[DeviceInfo], index: isize) -> Option<u32> {
+    devices.get(index as usize).map(|device| device.id)
+}
+
+fn balance_text(pan: f32) -> String {
+    if (pan - 0.5).abs() < 0.02 {
+        "Centered".to_string()
+    } else if pan < 0.5 {
+        format!("L {:.0}", (0.5 - pan) * 200.0)
+    } else {
+        format!("R {:.0}", (pan - 0.5) * 200.0)
+    }
+}
+
+// Silence unused import if a row view is only held to keep the stack alive.
+impl AppRowUi {
+    fn _keep(&self) -> &NSView {
+        &self.row
+    }
+}

@@ -2,15 +2,16 @@ mod apps;
 mod audio;
 mod chain;
 mod engine;
+mod mac_ui;
 mod menu_bar;
 mod model;
 mod store;
-mod ui;
 mod update;
 
 use std::process::ExitCode;
 
-use eframe::egui;
+use objc2::MainThreadMarker;
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 
 fn main() -> ExitCode {
     if std::env::args().skip(1).any(|arg| arg == "--list") {
@@ -23,24 +24,17 @@ fn main() -> ExitCode {
         };
     }
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Gainlet")
-            .with_inner_size([900.0, 720.0])
-            .with_min_inner_size([760.0, 520.0]),
-        ..Default::default()
+    let Some(mtm) = MainThreadMarker::new() else {
+        eprintln!("gainlet: must start on the main thread");
+        return ExitCode::from(1);
     };
-    match eframe::run_native(
-        "Gainlet",
-        options,
-        Box::new(|cc| Ok(Box::new(ui::GainletApp::new(&cc.egui_ctx)))),
-    ) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("{err}");
-            ExitCode::from(1)
-        }
-    }
+    let app = NSApplication::sharedApplication(mtm);
+    let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let menu = menu_bar::MenuBar::install().expect("menu bar icon");
+    let _session = mac_ui::start(mtm, menu);
+    app.activate();
+    app.run();
+    ExitCode::SUCCESS
 }
 
 fn list_devices() -> Result<(), String> {
