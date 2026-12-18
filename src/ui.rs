@@ -8,6 +8,7 @@ use eframe::egui::{
 use crate::engine::Engine;
 use crate::menu_bar::MenuBar;
 use crate::model::{AppRow, DeviceInfo, Snapshot};
+use crate::update::{UpdateState, Updater, VERSION};
 
 const PANEL_WIDTH: f32 = 900.0;
 
@@ -24,6 +25,7 @@ pub struct GainletApp {
     engine: Engine,
     knobs: HashMap<String, (f32, f64)>,
     menu: Option<MenuBar>,
+    updater: Updater,
     panel_open: bool,
     quit: bool,
     placed: bool,
@@ -36,6 +38,7 @@ impl GainletApp {
             engine: Engine::new(),
             knobs: HashMap::new(),
             menu: MenuBar::install(),
+            updater: Updater::new(),
             panel_open: true,
             quit: false,
             placed: false,
@@ -63,6 +66,16 @@ impl GainletApp {
 impl eframe::App for GainletApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.engine.refresh_if_due();
+        self.updater.poll();
+        if self.updater.ready() {
+            match self.updater.begin_install() {
+                Ok(()) => {
+                    self.quit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Err(message) => self.updater.fail(message),
+            }
+        }
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
 
         if !self.placed {
@@ -90,9 +103,13 @@ impl eframe::App for GainletApp {
         let snapshot = self.engine.snapshot().clone();
 
         CentralPanel::default().show(ui, |ui| {
-            if header(ui, &snapshot) {
-                self.quit = true;
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            match header(ui, &snapshot, self.updater.state()) {
+                HeaderAction::Update => self.updater.start_download(),
+                HeaderAction::Quit => {
+                    self.quit = true;
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                HeaderAction::None => {}
             }
             ui.add_space(8.0);
             system_card(ui, &mut self.engine, &snapshot, &mut self.knobs, now);
@@ -100,9 +117,9 @@ impl eframe::App for GainletApp {
             apps_card(ui, &mut self.engine, &snapshot, &mut self.knobs, now);
             ui.add_space(8.0);
             ui.label(
-                RichText::new(
-                    "The menu-bar icon opens this panel. Closing it leaves Gainlet running. Quit exits. Per-app volume asks for System Audio Recording the first time.",
-                )
+                RichText::new(format!(
+                    "Gainlet {VERSION}. The menu-bar icon opens this panel. Closing it leaves Gainlet running. Quit exits."
+                ))
                 .size(11.0)
                 .color(DIM),
             );
@@ -110,13 +127,39 @@ impl eframe::App for GainletApp {
     }
 }
 
-fn header(ui: &mut egui::Ui, snapshot: &Snapshot) -> bool {
-    let mut quit = false;
+enum HeaderAction {
+    None,
+    Quit,
+    Update,
+}
+
+fn header(ui: &mut egui::Ui, snapshot: &Snapshot, update: &UpdateState) -> HeaderAction {
+    let mut action = HeaderAction::None;
     ui.horizontal(|ui| {
         ui.label(RichText::new("Gainlet").strong().size(20.0).color(TEXT));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.small_button("Quit").clicked() {
-                quit = true;
+                action = HeaderAction::Quit;
+            }
+            match update {
+                UpdateState::Available(release) => {
+                    if ui
+                        .small_button(format!("Update {}", release.version))
+                        .clicked()
+                    {
+                        action = HeaderAction::Update;
+                    }
+                }
+                UpdateState::Downloading(_) => {
+                    ui.label(RichText::new("Downloading…").color(DIM).size(12.0));
+                }
+                UpdateState::Failed { message, .. } => {
+                    ui.label(RichText::new(message).color(WARN).size(12.0));
+                    if ui.small_button("Retry update").clicked() {
+                        action = HeaderAction::Update;
+                    }
+                }
+                UpdateState::Idle => {}
             }
             let color = if snapshot.status.starts_with("Ready")
                 || snapshot.status.starts_with("Capturing")
@@ -128,7 +171,7 @@ fn header(ui: &mut egui::Ui, snapshot: &Snapshot) -> bool {
             ui.label(RichText::new(&snapshot.status).color(color).size(12.0));
         });
     });
-    quit
+    action
 }
 
 fn system_card(

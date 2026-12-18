@@ -6,6 +6,7 @@ mod menu_bar;
 mod model;
 mod store;
 mod ui;
+mod update;
 
 use std::process::ExitCode;
 
