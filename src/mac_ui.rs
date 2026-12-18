@@ -33,6 +33,7 @@ const TAG_INPUT_DEVICE: isize = 13;
 const TAG_ALERTS_DEVICE: isize = 14;
 const TAG_MUTE: isize = 15;
 const TAG_FOLLOW_NEW: isize = 16;
+const TAG_FOLLOW_NEW_INPUT: isize = 17;
 const TAG_QUIT: isize = 50;
 const TAG_UPDATE: isize = 51;
 const TAG_MANAGE_APPS: isize = 52;
@@ -68,6 +69,7 @@ struct Parts {
     output_devices: Retained<NSPopUpButton>,
     mute: Retained<NSButton>,
     follow_new: Retained<NSButton>,
+    follow_new_input: Retained<NSButton>,
     balance_slider: Retained<NSSlider>,
     balance_value: Retained<NSTextField>,
     input_slider: Retained<NSSlider>,
@@ -160,6 +162,7 @@ impl Controller {
         let output_devices = popup(mtm, TAG_OUTPUT_DEVICE, target);
         let mute = checkbox(mtm, "Mute", TAG_MUTE, target);
         let follow_new = checkbox(mtm, "Switch to new output", TAG_FOLLOW_NEW, target);
+        let follow_new_input = checkbox(mtm, "Switch to new input", TAG_FOLLOW_NEW_INPUT, target);
         let balance_slider = slider(mtm, 0.0, 100.0, TAG_BALANCE, target);
         let balance_value = balance_label(mtm);
         let input_slider = slider(mtm, 0.0, 100.0, TAG_INPUT, target);
@@ -261,6 +264,10 @@ impl Controller {
                     view_box(input_devices.clone()),
                 ],
             ),
+            NSStackViewGravity::Top,
+        );
+        root.addView_inGravity(
+            &*row(mtm, vec![view_box(follow_new_input.clone())]),
             NSStackViewGravity::Top,
         );
         root.addView_inGravity(
@@ -394,6 +401,7 @@ impl Controller {
                 output_devices,
                 mute,
                 follow_new,
+                follow_new_input,
                 balance_slider,
                 balance_value,
                 input_slider,
@@ -518,6 +526,13 @@ impl Controller {
                 .engine
                 .borrow_mut()
                 .set_follow_new_output(value >= 0.5);
+            return;
+        }
+        if tag == TAG_FOLLOW_NEW_INPUT {
+            self.ivars()
+                .engine
+                .borrow_mut()
+                .set_follow_new_input(value >= 0.5);
             return;
         }
         if tag == TAG_MUTE {
@@ -647,6 +662,9 @@ impl Controller {
         parts
             .follow_new
             .setState(if snapshot.follow_new_output { 1 } else { 0 });
+        parts
+            .follow_new_input
+            .setState(if snapshot.follow_new_input { 1 } else { 0 });
         fill_popup(
             &parts.output_devices,
             &snapshot.output_devices,
@@ -1445,7 +1463,7 @@ fn device_popup(mtm: MainThreadMarker, tag: isize, target: &AnyObject) -> Retain
     let popup =
         NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, false);
     wire(&popup, tag, target);
-    pin_width(&popup, 168.0);
+    pin_width(&popup, 140.0);
     popup
 }
 
@@ -1454,20 +1472,15 @@ fn device_pair(
     output: Retained<NSPopUpButton>,
     input: Retained<NSPopUpButton>,
 ) -> Retained<NSView> {
-    let output_row = as_view(row(
+    as_view(row(
         mtm,
-        vec![as_view(side_label(mtm, "Out")), view_box(output)],
-    ));
-    let input_row = as_view(row(
-        mtm,
-        vec![as_view(side_label(mtm, "In")), view_box(input)],
-    ));
-    let rows = [&*output_row, &*input_row];
-    let pair = NSStackView::stackViewWithViews(&objc2_foundation::NSArray::from_slice(&rows), mtm);
-    pair.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
-    pair.setAlignment(NSLayoutAttribute::Leading);
-    pair.setSpacing(2.0);
-    as_view(pair)
+        vec![
+            as_view(side_label(mtm, "Out")),
+            view_box(output),
+            as_view(side_label(mtm, "In")),
+            view_box(input),
+        ],
+    ))
 }
 
 fn fill_redirect(button: &NSPopUpButton, devices: &[DeviceInfo], selected: Option<&str>) {

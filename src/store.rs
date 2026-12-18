@@ -95,6 +95,9 @@ pub struct Store {
     /// When set, a newly connected output device becomes the system output.
     #[serde(default)]
     follow_new_output: bool,
+    /// When set, a newly connected input device becomes the system input.
+    #[serde(default)]
+    follow_new_input: bool,
     /// Apps that have played, kept until they are removed or uninstalled.
     #[serde(default)]
     remembered: BTreeMap<String, RememberedApp>,
@@ -123,6 +126,15 @@ impl Store {
 
     pub fn set_follow_new_output(&mut self, on: bool) {
         self.follow_new_output = on;
+        self.save();
+    }
+
+    pub fn follows_new_input(&self) -> bool {
+        self.follow_new_input
+    }
+
+    pub fn set_follow_new_input(&mut self, on: bool) {
+        self.follow_new_input = on;
         self.save();
     }
 

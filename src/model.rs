@@ -54,6 +54,8 @@ pub struct Snapshot {
     pub general_bands: [f32; 10],
     /// Switch the system output when a new output device is connected.
     pub follow_new_output: bool,
+    /// Switch the system input when a new input device is connected.
+    pub follow_new_input: bool,
 }
 
 impl Default for Snapshot {
@@ -76,6 +78,7 @@ impl Default for Snapshot {
             general_preset: "normal".to_string(),
             general_bands: [0.0; 10],
             follow_new_output: false,
+            follow_new_input: false,
         }
     }
 }

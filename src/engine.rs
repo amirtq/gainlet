@@ -37,10 +37,8 @@ pub struct Engine {
     last_refresh: Instant,
     dirty: bool,
     error: Option<String>,
-    /// `None` until the first device list is seen, so startup is not a new device.
-    known_outputs: Option<BTreeSet<String>>,
-    followed_uid: Option<String>,
-    restore_uid: Option<String>,
+    output_follow: DeviceFollow,
+    input_follow: DeviceFollow,
 }
 
 impl Engine {
@@ -57,9 +55,8 @@ impl Engine {
             last_refresh: Instant::now() - Duration::from_secs(10),
             dirty: false,
             error: None,
-            known_outputs: None,
-            followed_uid: None,
-            restore_uid: None,
+            output_follow: DeviceFollow::new(),
+            input_follow: DeviceFollow::new(),
         };
         engine.refresh();
         engine
@@ -79,7 +76,7 @@ impl Engine {
         self.last_refresh = Instant::now();
         self.apps = list_apps(&self.system);
         self.remember_playing();
-        self.adopt_new_output();
+        self.adopt_new_devices();
         self.reconcile();
         self.publish();
         if self.dirty {
@@ -130,17 +127,20 @@ impl Engine {
     pub fn set_follow_new_output(&mut self, on: bool) {
         self.store.set_follow_new_output(on);
         self.dirty = true;
-        let devices = audio::output_devices(&self.system);
-        self.known_outputs = Some(devices.into_iter().map(|device| device.uid).collect());
+        self.output_follow.seed(audio::output_devices(&self.system));
+        self.publish();
+    }
+
+    pub fn set_follow_new_input(&mut self, on: bool) {
+        self.store.set_follow_new_input(on);
+        self.dirty = true;
+        self.input_follow.seed(audio::input_devices(&self.system));
         self.publish();
     }
 
     pub fn set_output_device(&mut self, id: u32) {
-        let uid = audio::device_uid(id);
-        if self.followed_uid.as_ref() != uid.as_ref() {
-            self.followed_uid = None;
-            self.restore_uid = None;
-        }
+        self.output_follow
+            .forget_unless(audio::device_uid(id).as_deref());
         if let Err(err) = audio::set_default_device(&self.system, Scope::Output, id) {
             self.error = Some(err);
             return;
@@ -173,6 +173,8 @@ impl Engine {
     }
 
     pub fn set_input_device(&mut self, id: u32) {
+        self.input_follow
+            .forget_unless(audio::device_uid(id).as_deref());
         if let Err(err) = audio::set_default_device(&self.system, Scope::Input, id) {
             self.error = Some(err);
         }
@@ -351,51 +353,33 @@ impl Engine {
         pref.has_own_processing() || (app.playing && shaped)
     }
 
-    fn adopt_new_output(&mut self) {
-        let devices = audio::output_devices(&self.system);
-        let present: BTreeSet<String> = devices.iter().map(|device| device.uid.clone()).collect();
-        let Some(known) = self.known_outputs.clone() else {
-            self.known_outputs = Some(present);
-            return;
-        };
-        if let Some(followed) = self.followed_uid.clone() {
-            let current =
-                audio::default_device(&self.system, Scope::Output).and_then(audio::device_uid);
-            if present.contains(&followed) && current.as_deref() != Some(followed.as_str()) {
-                self.followed_uid = None;
-                self.restore_uid = None;
-            } else if !present.contains(&followed) {
-                if let Some(restore) = self.restore_uid.clone() {
-                    if let Some(device) = devices.iter().find(|device| device.uid == restore) {
-                        if let Err(err) =
-                            audio::set_default_device(&self.system, Scope::Output, device.id)
-                        {
-                            self.error = Some(err);
-                        }
-                    }
-                }
-                self.followed_uid = None;
-                self.restore_uid = None;
+    fn adopt_new_devices(&mut self) {
+        let output_id = self.output_follow.next(
+            self.store.follows_new_output(),
+            &audio::output_devices(&self.system),
+            audio::default_device(&self.system, Scope::Output)
+                .and_then(audio::device_uid)
+                .as_deref(),
+        );
+        if let Some(id) = output_id {
+            if let Err(err) = audio::set_default_device(&self.system, Scope::Output, id) {
+                self.error = Some(err);
+                self.output_follow.clear_target();
             }
         }
-        if self.store.follows_new_output() {
-            if let Some(device) = added_output(&known, &devices) {
-                let current =
-                    audio::default_device(&self.system, Scope::Output).and_then(audio::device_uid);
-                if current.as_deref() != Some(device.uid.as_str()) {
-                    self.restore_uid = current;
-                    self.followed_uid = Some(device.uid.clone());
-                    if let Err(err) =
-                        audio::set_default_device(&self.system, Scope::Output, device.id)
-                    {
-                        self.error = Some(err);
-                        self.followed_uid = None;
-                        self.restore_uid = None;
-                    }
-                }
+        let input_id = self.input_follow.next(
+            self.store.follows_new_input(),
+            &audio::input_devices(&self.system),
+            audio::default_device(&self.system, Scope::Input)
+                .and_then(audio::device_uid)
+                .as_deref(),
+        );
+        if let Some(id) = input_id {
+            if let Err(err) = audio::set_default_device(&self.system, Scope::Input, id) {
+                self.error = Some(err);
+                self.input_follow.clear_target();
             }
         }
-        self.known_outputs = Some(present);
     }
 
     fn remember_playing(&mut self) {
@@ -578,6 +562,7 @@ impl Engine {
             general_preset: self.store.general().preset.clone(),
             general_bands: self.store.general().bands,
             follow_new_output: self.store.follows_new_output(),
+            follow_new_input: self.store.follows_new_input(),
         };
         self.note_status();
     }
@@ -680,6 +665,79 @@ mod tests {
         let (list, tap) = listed_or_tapped(false, false, true, false);
         assert!(list);
         assert!(tap);
+    }
+}
+
+struct DeviceFollow {
+    known: Option<BTreeSet<String>>,
+    followed: Option<String>,
+    restore: Option<String>,
+}
+
+impl DeviceFollow {
+    fn new() -> Self {
+        Self {
+            known: None,
+            followed: None,
+            restore: None,
+        }
+    }
+
+    fn seed(&mut self, devices: Vec<DeviceInfo>) {
+        self.known = Some(devices.into_iter().map(|device| device.uid).collect());
+    }
+
+    fn forget_unless(&mut self, uid: Option<&str>) {
+        if self.followed.as_deref() != uid {
+            self.followed = None;
+            self.restore = None;
+        }
+    }
+
+    fn clear_target(&mut self) {
+        self.followed = None;
+        self.restore = None;
+    }
+
+    /// Returns the device id to select, if the default should change.
+    fn next(
+        &mut self,
+        enabled: bool,
+        devices: &[DeviceInfo],
+        current: Option<&str>,
+    ) -> Option<u32> {
+        let present: BTreeSet<String> = devices.iter().map(|device| device.uid.clone()).collect();
+        let Some(known) = self.known.clone() else {
+            self.known = Some(present);
+            return None;
+        };
+        let mut switch_to = None;
+        if let Some(followed) = self.followed.clone() {
+            if present.contains(&followed) && current != Some(followed.as_str()) {
+                self.followed = None;
+                self.restore = None;
+            } else if !present.contains(&followed) {
+                if let Some(restore) = self.restore.clone() {
+                    switch_to = devices
+                        .iter()
+                        .find(|device| device.uid == restore)
+                        .map(|device| device.id);
+                }
+                self.followed = None;
+                self.restore = None;
+            }
+        }
+        if enabled {
+            if let Some(device) = added_output(&known, devices) {
+                if current != Some(device.uid.as_str()) {
+                    self.restore = current.map(str::to_string);
+                    self.followed = Some(device.uid.clone());
+                    switch_to = Some(device.id);
+                }
+            }
+        }
+        self.known = Some(present);
+        switch_to
     }
 }
 
