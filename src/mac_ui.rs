@@ -41,7 +41,7 @@ const TAG_APP_FAVORITE: isize = 3000;
 struct AppRowUi {
     key: String,
     star: Retained<NSButton>,
-    dot: Retained<NSTextField>,
+    speaker: Retained<NSImageView>,
     slider: Retained<NSSlider>,
     percent: Retained<NSTextField>,
     redirect: Retained<NSPopUpButton>,
@@ -697,11 +697,7 @@ impl Controller {
             } else {
                 "☆"
             }));
-            set_text(&row.dot, if app.playing { "●" } else { "○" });
-            let playing = NSColor::controlAccentColor();
-            let idle = NSColor::tertiaryLabelColor();
-            row.dot
-                .setTextColor(Some(if app.playing { &playing } else { &idle }));
+            set_speaker_tint(&row.speaker, app.playing);
             set_slider(&row.slider, app.gain * 100.0, dragging);
             set_text(&row.percent, &format!("{:.0}%", app.gain * 100.0));
             if !dragging {
@@ -733,7 +729,7 @@ impl Controller {
                 target,
             );
             star.setBordered(false);
-            let dot = fixed_label(mtm, if app.playing { "●" } else { "○" });
+            let speaker = speaker_mark(mtm, app.playing);
             let name = body_label(mtm, &app.name);
             pin_width(&name, 130.0);
             let slider = slider(mtm, 0.0, 150.0, TAG_APP_GAIN + index as isize, target);
@@ -744,7 +740,7 @@ impl Controller {
                 mtm,
                 vec![
                     view_box(star.clone()),
-                    view_box(dot.clone()),
+                    view_box(speaker.clone()),
                     view_box(icon),
                     view_box(name),
                     view_box(slider.clone()),
@@ -756,7 +752,7 @@ impl Controller {
             rows.push(AppRowUi {
                 key: app.key.clone(),
                 star,
-                dot,
+                speaker,
                 slider,
                 percent,
                 redirect,
@@ -779,6 +775,25 @@ pub fn start(mtm: MainThreadMarker, menu: MenuBar) -> Session {
     Session {
         _controller: Controller::new(mtm, menu),
     }
+}
+
+fn speaker_mark(mtm: MainThreadMarker, playing: bool) -> Retained<NSImageView> {
+    let view = NSImageView::initWithFrame(NSImageView::alloc(mtm), NSRect::ZERO);
+    view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        ns_string!("speaker.wave.2.fill"),
+        Some(ns_string!("Playing")),
+    );
+    view.setImage(image.as_deref());
+    pin_size(&view, 14.0);
+    set_speaker_tint(&view, playing);
+    view
+}
+
+fn set_speaker_tint(view: &NSImageView, playing: bool) {
+    let playing_color = NSColor::controlAccentColor();
+    let idle = NSColor::tertiaryLabelColor();
+    view.setContentTintColor(Some(if playing { &playing_color } else { &idle }));
 }
 
 fn app_icon(mtm: MainThreadMarker, key: &str, bundle_path: Option<&str>) -> Retained<NSImageView> {
