@@ -2,6 +2,7 @@ mod apps;
 mod audio;
 mod chain;
 mod engine;
+mod eq;
 mod mac_ui;
 mod menu_bar;
 mod model;

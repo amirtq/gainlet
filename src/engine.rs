@@ -1,7 +1,8 @@
 //! Owns system controls and the per-app taps.
 //!
-//! Taps are created only while an app is turned away from unity gain or sent
-//! to another device, and only while that app has a live Core Audio process.
+//! Taps are created while an app is turned away from unity gain, sent to
+//! another device, or heard through a non-flat equalizer, and only while that
+//! app has a live Core Audio process.
 //! A failed tap is not retried for a few seconds, so a permission denial cannot
 //! mute and unmute the app on every refresh.
 
@@ -13,6 +14,7 @@ use coreaudio::{AudioObject, Process, Scope, System};
 use crate::apps::{TrackedApp, list_apps};
 use crate::audio::{self, system};
 use crate::chain::AppChain;
+use crate::eq::{BANDS, EqCurve, match_preset};
 use crate::model::{AppRow, Snapshot};
 use crate::store::{AppPref, Store};
 
@@ -174,6 +176,63 @@ impl Engine {
         self.publish();
     }
 
+    pub fn set_general_preset(&mut self, id: &str) {
+        let Some(eq) = EqCurve::from_preset(id) else {
+            return;
+        };
+        self.store.set_general(eq);
+        self.dirty = true;
+        self.reconcile();
+        self.publish();
+    }
+
+    pub fn set_general_band(&mut self, band: usize, db: f32) {
+        if band >= BANDS {
+            return;
+        }
+        let mut eq = self.store.general().clone();
+        eq.bands[band] = db.clamp(-12.0, 12.0);
+        eq.preset = match_preset(&eq.bands).to_string();
+        self.store.set_general(eq);
+        self.dirty = true;
+        self.reconcile();
+        self.publish();
+    }
+
+    pub fn set_app_inherit(&mut self, key: &str, inherit: bool) {
+        let mut pref = self.pref_named(key);
+        if pref.eq_inherit && !inherit && pref.eq.is_normal() {
+            pref.eq = self.store.general().clone();
+        }
+        pref.eq_inherit = inherit;
+        self.write_pref(key, pref);
+        self.reconcile();
+        self.publish();
+    }
+
+    pub fn set_app_preset(&mut self, key: &str, id: &str) {
+        let Some(eq) = EqCurve::from_preset(id) else {
+            return;
+        };
+        let mut pref = self.pref_named(key);
+        pref.eq = eq;
+        self.write_pref(key, pref);
+        self.reconcile();
+        self.publish();
+    }
+
+    pub fn set_app_band(&mut self, key: &str, band: usize, db: f32) {
+        if band >= BANDS {
+            return;
+        }
+        let mut pref = self.pref_named(key);
+        pref.eq.bands[band] = db.clamp(-12.0, 12.0);
+        pref.eq.preset = match_preset(&pref.eq.bands).to_string();
+        self.write_pref(key, pref);
+        self.reconcile();
+        self.publish();
+    }
+
     pub fn set_favorite(&mut self, key: &str, favorite: bool) {
         let mut pref = self.pref_named(key);
         pref.favorite = favorite;
@@ -214,7 +273,7 @@ impl Engine {
         let apps = self.apps.clone();
         for app in apps {
             let pref = self.store.pref(&app.key);
-            if !pref.needs_capture() || app.process_ids.is_empty() {
+            if !pref.needs_capture(self.store.general()) || app.process_ids.is_empty() {
                 continue;
             }
             let device = pref
@@ -225,20 +284,21 @@ impl Engine {
             if device.is_empty() {
                 continue;
             }
-            self.sync_running(&app, &device, pref.gain);
+            let bands = pref.effective_eq(self.store.general()).bands;
+            self.sync_running(&app, &device, pref.gain, bands);
         }
     }
 
     fn should_capture(&self, key: &str) -> bool {
         let pref = self.store.pref(key);
-        pref.needs_capture()
+        pref.needs_capture(self.store.general())
             && self
                 .apps
                 .iter()
                 .any(|app| app.key == key && !app.process_ids.is_empty())
     }
 
-    fn sync_running(&mut self, app: &TrackedApp, device: &str, gain: f32) {
+    fn sync_running(&mut self, app: &TrackedApp, device: &str, gain: f32, bands: [f32; BANDS]) {
         let same_device = self
             .running
             .get(&app.key)
@@ -249,8 +309,8 @@ impl Engine {
             .is_some_and(|run| run.ids == app.process_ids);
 
         if same_device && same_ids {
+            self.push_audio(&app.key, gain, bands);
             if let Some(run) = self.running.get_mut(&app.key) {
-                run.chain.set_gain(gain);
                 run.ids_changed_at = None;
             }
             return;
@@ -262,9 +322,9 @@ impl Engine {
                     .is_some_and(|since| since.elapsed() >= Duration::from_millis(500))
             });
             if !ready {
+                self.push_audio(&app.key, gain, bands);
                 if let Some(run) = self.running.get_mut(&app.key) {
                     run.ids_changed_at.get_or_insert_with(Instant::now);
-                    run.chain.set_gain(gain);
                 }
                 return;
             }
@@ -277,10 +337,22 @@ impl Engine {
             }
         }
 
-        self.rebuild(app, device, gain);
+        self.rebuild(app, device, gain, bands);
     }
 
-    fn rebuild(&mut self, app: &TrackedApp, device: &str, gain: f32) {
+    fn push_audio(&mut self, key: &str, gain: f32, bands: [f32; BANDS]) {
+        let Some(run) = self.running.get(key) else {
+            return;
+        };
+        let rate = run.chain.sample_rate();
+        let Some(run) = self.running.get_mut(key) else {
+            return;
+        };
+        run.chain.set_gain(gain);
+        run.chain.set_eq(&bands, rate);
+    }
+
+    fn rebuild(&mut self, app: &TrackedApp, device: &str, gain: f32, bands: [f32; BANDS]) {
         self.running.remove(&app.key);
         let processes: Vec<AudioObject<Process>> = app
             .process_ids
@@ -288,7 +360,7 @@ impl Engine {
             .copied()
             .map(AudioObject::<Process>::from)
             .collect();
-        match AppChain::start(&processes, &app.name, device, gain) {
+        match AppChain::start(&processes, &app.name, device, gain, &bands) {
             Ok(chain) => {
                 self.failures.remove(&app.key);
                 self.error = None;
@@ -332,7 +404,11 @@ impl Engine {
         let mut apps = Vec::new();
         for app in &self.apps {
             let pref = self.store.pref(&app.key);
-            if !(app.playing || app.in_applications || pref.favorite || pref.needs_capture()) {
+            if !(app.playing
+                || app.in_applications
+                || pref.favorite
+                || pref.needs_capture(self.store.general()))
+            {
                 continue;
             }
             apps.push(self.row(
@@ -347,7 +423,7 @@ impl Engine {
             if apps.iter().any(|row| row.key == *key) {
                 continue;
             }
-            if !(pref.favorite || pref.needs_capture()) {
+            if !(pref.favorite || pref.needs_capture(self.store.general())) {
                 continue;
             }
             let name = if pref.name.is_empty() {
@@ -379,6 +455,8 @@ impl Engine {
             effects_device,
             apps,
             status: String::new(),
+            general_preset: self.store.general().preset.clone(),
+            general_bands: self.store.general().bands,
         };
         self.note_status();
     }
@@ -413,6 +491,9 @@ impl Engine {
             redirect: pref.redirect.clone(),
             favorite: pref.favorite,
             captured: self.running.contains_key(key),
+            eq_inherit: pref.eq_inherit,
+            eq_preset: pref.eq.preset.clone(),
+            eq_bands: pref.eq.bands,
         }
     }
 }

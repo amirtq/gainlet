@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
+use crate::eq::EqCurve;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppPref {
     #[serde(default)]
@@ -13,10 +15,19 @@ pub struct AppPref {
     pub redirect: Option<String>,
     #[serde(default)]
     pub favorite: bool,
+    /// Follow the general equalizer. Turning this off keeps `eq` for later.
+    #[serde(default = "inherit_eq")]
+    pub eq_inherit: bool,
+    #[serde(default)]
+    pub eq: EqCurve,
 }
 
 fn unity() -> f32 {
     1.0
+}
+
+fn inherit_eq() -> bool {
+    true
 }
 
 impl Default for AppPref {
@@ -26,15 +37,32 @@ impl Default for AppPref {
             gain: 1.0,
             redirect: None,
             favorite: false,
+            eq_inherit: true,
+            eq: EqCurve::normal(),
         }
     }
 }
 
 impl AppPref {
+    /// The curve this app actually hears.
+    pub fn effective_eq<'a>(&'a self, general: &'a EqCurve) -> &'a EqCurve {
+        if self.eq_inherit { general } else { &self.eq }
+    }
+
     /// A tap is only worth its CPU (and the menu-bar recording dot) when the
-    /// app is not playing straight through to the default output.
-    pub fn needs_capture(&self) -> bool {
-        self.redirect.is_some() || (self.gain - 1.0).abs() > 0.01
+    /// app is not playing straight through, untouched, to the default output.
+    pub fn needs_capture(&self, general: &EqCurve) -> bool {
+        self.redirect.is_some()
+            || (self.gain - 1.0).abs() > 0.01
+            || !self.effective_eq(general).is_flat()
+    }
+
+    fn is_stored_default(&self) -> bool {
+        (self.gain - 1.0).abs() <= 0.01
+            && self.redirect.is_none()
+            && !self.favorite
+            && self.eq_inherit
+            && self.eq.is_normal()
     }
 }
 
@@ -42,6 +70,8 @@ impl AppPref {
 pub struct Store {
     #[serde(default)]
     apps: BTreeMap<String, AppPref>,
+    #[serde(default)]
+    general: EqCurve,
 }
 
 impl Store {
@@ -50,6 +80,15 @@ impl Store {
             return Self::default();
         };
         serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    pub fn general(&self) -> &EqCurve {
+        &self.general
+    }
+
+    pub fn set_general(&mut self, eq: EqCurve) {
+        self.general = eq;
+        self.save();
     }
 
     pub fn pref(&self, key: &str) -> AppPref {
@@ -61,8 +100,7 @@ impl Store {
     }
 
     pub fn update(&mut self, key: &str, pref: AppPref) {
-        let untouched =
-            (pref.gain - 1.0).abs() <= 0.01 && pref.redirect.is_none() && !pref.favorite;
+        let untouched = pref.is_stored_default();
         if untouched {
             self.apps.remove(key);
         } else {

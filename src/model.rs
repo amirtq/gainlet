@@ -22,6 +22,11 @@ pub struct AppRow {
     pub favorite: bool,
     /// A process tap is live for this app.
     pub captured: bool,
+    /// Hear the general equalizer.
+    pub eq_inherit: bool,
+    /// Preset id for this app's own curve, or `custom`.
+    pub eq_preset: String,
+    pub eq_bands: [f32; 10],
 }
 
 /// Everything the window draws, owned by the audio engine.
@@ -43,6 +48,8 @@ pub struct Snapshot {
     pub effects_device: u32,
     pub apps: Vec<AppRow>,
     pub status: String,
+    pub general_preset: String,
+    pub general_bands: [f32; 10],
 }
 
 impl Default for Snapshot {
@@ -62,6 +69,8 @@ impl Default for Snapshot {
             effects_device: 0,
             apps: Vec::new(),
             status: "Starting…".to_string(),
+            general_preset: "normal".to_string(),
+            general_bands: [0.0; 10],
         }
     }
 }

@@ -19,6 +19,7 @@ use objc2_foundation::{
     NSSize, NSString, NSTimer, ns_string,
 };
 
+use crate::eq::{EqCurve, PRESETS, band_label};
 use crate::menu_bar::MenuBar;
 use crate::model::{DeviceInfo, Snapshot};
 use crate::update::{UpdateNotice, UpdateState, Updater, VERSION};
@@ -36,6 +37,11 @@ const TAG_UPDATE: isize = 51;
 const TAG_APP_GAIN: isize = 1000;
 const TAG_APP_REDIRECT: isize = 2000;
 const TAG_APP_FAVORITE: isize = 3000;
+const TAG_EQ_PRESET: isize = 60;
+const TAG_EQ_BAND: isize = 70;
+const TAG_APP_INHERIT: isize = 4000;
+const TAG_APP_EQ_PRESET: isize = 5000;
+const TAG_APP_EQ_BAND: isize = 6000;
 
 #[allow(dead_code)]
 struct AppRowUi {
@@ -45,6 +51,10 @@ struct AppRowUi {
     slider: Retained<NSSlider>,
     percent: Retained<NSTextField>,
     redirect: Retained<NSPopUpButton>,
+    inherit: Retained<NSButton>,
+    eq_preset: Retained<NSPopUpButton>,
+    eq_sliders: Vec<Retained<NSSlider>>,
+    eq_row: Retained<NSStackView>,
     row: Retained<NSStackView>,
 }
 
@@ -61,6 +71,8 @@ struct Parts {
     alerts_slider: Retained<NSSlider>,
     alerts_percent: Retained<NSTextField>,
     alerts_devices: Retained<NSPopUpButton>,
+    eq_preset: Retained<NSPopUpButton>,
+    eq_sliders: Vec<Retained<NSSlider>>,
     apps: Retained<NSStackView>,
     status: Retained<NSTextField>,
     update_button: Retained<NSButton>,
@@ -143,7 +155,7 @@ impl Controller {
         let output_devices = popup(mtm, TAG_OUTPUT_DEVICE, target);
         let mute = checkbox(mtm, "Mute", TAG_MUTE, target);
         let balance_slider = slider(mtm, 0.0, 100.0, TAG_BALANCE, target);
-        let balance_value = percent_label(mtm);
+        let balance_value = balance_label(mtm);
         let input_slider = slider(mtm, 0.0, 100.0, TAG_INPUT, target);
         let input_percent = percent_label(mtm);
         let input_devices = popup(mtm, TAG_INPUT_DEVICE, target);
@@ -156,6 +168,7 @@ impl Controller {
         apps.setAlignment(NSLayoutAttribute::Leading);
         apps.setSpacing(2.0);
         apps.setDistribution(NSStackViewDistribution::Fill);
+        apps.setDetachesHiddenViews(true);
 
         let root =
             NSStackView::stackViewWithViews(&objc2_foundation::NSArray::from_slice(&[]), mtm);
@@ -252,6 +265,9 @@ impl Controller {
             ),
             NSStackViewGravity::Top,
         );
+        let (eq_preset, eq_sliders, eq_strip) = eq_strip(mtm, TAG_EQ_PRESET, TAG_EQ_BAND, target);
+        root.addView_inGravity(&*heading(mtm, "Equalizer"), NSStackViewGravity::Top);
+        root.addView_inGravity(&*eq_strip, NSStackViewGravity::Top);
         root.addView_inGravity(&*heading(mtm, "Applications"), NSStackViewGravity::Top);
         root.addView_inGravity(&*apps, NSStackViewGravity::Top);
 
@@ -375,6 +391,8 @@ impl Controller {
                 alerts_slider,
                 alerts_percent,
                 alerts_devices,
+                eq_preset,
+                eq_sliders,
                 apps,
                 status,
                 update_button,
@@ -502,6 +520,37 @@ impl Controller {
                     engine.set_effects_device(id);
                 }
             }
+            TAG_EQ_PRESET => {
+                if let Some(id) = preset_id(value as isize) {
+                    engine.set_general_preset(id);
+                }
+            }
+            tag if (TAG_EQ_BAND..TAG_EQ_BAND + 10).contains(&tag) => {
+                engine.set_general_band((tag - TAG_EQ_BAND) as usize, value as f32);
+            }
+            tag if (TAG_APP_INHERIT..TAG_APP_EQ_PRESET).contains(&tag) => {
+                let index = (tag - TAG_APP_INHERIT) as usize;
+                if let Some(key) = engine.snapshot().apps.get(index).map(|app| app.key.clone()) {
+                    engine.set_app_inherit(&key, value >= 0.5);
+                }
+            }
+            tag if (TAG_APP_EQ_PRESET..TAG_APP_EQ_BAND).contains(&tag) => {
+                let index = (tag - TAG_APP_EQ_PRESET) as usize;
+                if let Some(id) = preset_id(value as isize) {
+                    if let Some(key) = engine.snapshot().apps.get(index).map(|app| app.key.clone())
+                    {
+                        engine.set_app_preset(&key, id);
+                    }
+                }
+            }
+            tag if (TAG_APP_EQ_BAND..TAG_APP_EQ_BAND + 1000).contains(&tag) => {
+                let offset = (tag - TAG_APP_EQ_BAND) as usize;
+                let index = offset / 10;
+                let band = offset % 10;
+                if let Some(key) = engine.snapshot().apps.get(index).map(|app| app.key.clone()) {
+                    engine.set_app_band(&key, band, value as f32);
+                }
+            }
             tag if (TAG_APP_GAIN..TAG_APP_REDIRECT).contains(&tag) => {
                 let index = (tag - TAG_APP_GAIN) as usize;
                 if let Some(key) = engine.snapshot().apps.get(index).map(|app| app.key.clone()) {
@@ -594,6 +643,12 @@ impl Controller {
             dragging,
         );
         set_text(&parts.status, &snapshot.status);
+        if !dragging {
+            select_preset(&parts.eq_preset, &snapshot.general_preset);
+            for (band, slider) in parts.eq_sliders.iter().enumerate() {
+                set_slider(slider, snapshot.general_bands[band], false);
+            }
+        }
         self.sync_update();
         self.sync_apps(&snapshot, dragging);
         self.ivars().suppress.set(false);
@@ -701,6 +756,14 @@ impl Controller {
             set_slider(&row.slider, app.gain * 100.0, dragging);
             set_text(&row.percent, &format!("{:.0}%", app.gain * 100.0));
             if !dragging {
+                row.inherit.setState(if app.eq_inherit { 1 } else { 0 });
+                row.eq_row.setHidden(app.eq_inherit);
+                select_preset(&row.eq_preset, &app.eq_preset);
+                for (band, slider) in row.eq_sliders.iter().enumerate() {
+                    set_slider(slider, app.eq_bands[band], false);
+                }
+            }
+            if !dragging {
                 let index = redirect_index(&snapshot.output_devices, app.redirect.as_deref());
                 if row.redirect.indexOfSelectedItem() != index {
                     row.redirect.selectItemAtIndex(index);
@@ -730,6 +793,7 @@ impl Controller {
             );
             star.setBordered(false);
             let speaker = speaker_mark(mtm, app.playing);
+            let inherit = checkbox(mtm, "General", TAG_APP_INHERIT + index as isize, target);
             let name = body_label(mtm, &app.name);
             pin_width(&name, 130.0);
             let slider = slider(mtm, 0.0, 150.0, TAG_APP_GAIN + index as isize, target);
@@ -743,12 +807,21 @@ impl Controller {
                     view_box(speaker.clone()),
                     view_box(icon),
                     view_box(name),
+                    view_box(inherit.clone()),
                     view_box(slider.clone()),
                     view_box(percent.clone()),
                     view_box(redirect.clone()),
                 ],
             );
+            let (eq_preset, eq_sliders, eq_row) = eq_strip(
+                mtm,
+                TAG_APP_EQ_PRESET + index as isize,
+                TAG_APP_EQ_BAND + index as isize * 10,
+                target,
+            );
+            eq_row.setHidden(app.eq_inherit);
             parts.apps.addArrangedSubview(&*line);
+            parts.apps.addArrangedSubview(&*eq_row);
             rows.push(AppRowUi {
                 key: app.key.clone(),
                 star,
@@ -756,6 +829,10 @@ impl Controller {
                 slider,
                 percent,
                 redirect,
+                inherit,
+                eq_preset,
+                eq_sliders,
+                eq_row,
                 row: line,
             });
         }
@@ -775,6 +852,94 @@ pub fn start(mtm: MainThreadMarker, menu: MenuBar) -> Session {
     Session {
         _controller: Controller::new(mtm, menu),
     }
+}
+
+fn eq_strip(
+    mtm: MainThreadMarker,
+    preset_tag: isize,
+    band_tag: isize,
+    target: &AnyObject,
+) -> (
+    Retained<NSPopUpButton>,
+    Vec<Retained<NSSlider>>,
+    Retained<NSStackView>,
+) {
+    let preset =
+        NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, false);
+    wire(&preset, preset_tag, target);
+    pin_width(&preset, 140.0);
+    fill_presets(&preset);
+    let mut sliders = Vec::with_capacity(10);
+    let mut columns = Vec::with_capacity(10);
+    for band in 0..10 {
+        let (slider, column) = eq_column(mtm, band_label(band), band_tag + band as isize, target);
+        sliders.push(slider);
+        columns.push(column);
+    }
+    let bands = row(mtm, columns);
+    let preset_view = view_box(preset.clone());
+    let bands_view = view_box(bands);
+    let strip = NSStackView::stackViewWithViews(
+        &objc2_foundation::NSArray::from_slice(&[&*preset_view, &*bands_view]),
+        mtm,
+    );
+    strip.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+    strip.setAlignment(NSLayoutAttribute::Leading);
+    strip.setSpacing(6.0);
+    (preset, sliders, strip)
+}
+
+fn eq_column(
+    mtm: MainThreadMarker,
+    title: &str,
+    tag: isize,
+    target: &AnyObject,
+) -> (Retained<NSSlider>, Retained<NSView>) {
+    let label = secondary_label(mtm, title);
+    unsafe {
+        let _: () = msg_send![&*label, setFont: &*NSFont::systemFontOfSize(10.0)];
+        let _: () = msg_send![&*label, setAlignment: NSTextAlignment::Center];
+    }
+    let slider = slider(mtm, -12.0, 12.0, tag, target);
+    slider.setVertical(true);
+    pin_width(&slider, 28.0);
+    slider
+        .heightAnchor()
+        .constraintEqualToConstant(72.0)
+        .setActive(true);
+    let label_view = view_box(label);
+    let slider_view = view_box(slider.clone());
+    let column = NSStackView::stackViewWithViews(
+        &objc2_foundation::NSArray::from_slice(&[&*label_view, &*slider_view]),
+        mtm,
+    );
+    column.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+    column.setAlignment(NSLayoutAttribute::CenterX);
+    column.setSpacing(2.0);
+    (slider, as_view(column))
+}
+
+fn fill_presets(popup: &NSPopUpButton) {
+    popup.removeAllItems();
+    for preset in PRESETS {
+        popup.addItemWithTitle(&NSString::from_str(preset.label));
+    }
+    popup.addItemWithTitle(ns_string!("Custom"));
+}
+
+fn select_preset(popup: &NSPopUpButton, preset: &str) {
+    let index = EqCurve {
+        preset: preset.to_string(),
+        bands: [0.0; 10],
+    }
+    .preset_index();
+    if popup.indexOfSelectedItem() != index {
+        popup.selectItemAtIndex(index);
+    }
+}
+
+fn preset_id(index: isize) -> Option<&'static str> {
+    PRESETS.get(index as usize).map(|preset| preset.id)
 }
 
 fn speaker_mark(mtm: MainThreadMarker, playing: bool) -> Retained<NSImageView> {
@@ -934,6 +1099,15 @@ fn fixed_label(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
 
 fn label_box(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
     let label = body_label(mtm, text);
+    pin_width(&label, 72.0);
+    label
+}
+
+fn balance_label(mtm: MainThreadMarker) -> Retained<NSTextField> {
+    let label = secondary_label(mtm, "Centered");
+    unsafe {
+        let _: () = msg_send![&*label, setAlignment: NSTextAlignment::Right];
+    }
     pin_width(&label, 72.0);
     label
 }
@@ -1108,8 +1282,9 @@ fn redirect_index(devices: &[DeviceInfo], selected: Option<&str>) -> isize {
 fn is_popup_tag(tag: isize) -> bool {
     matches!(
         tag,
-        TAG_OUTPUT_DEVICE | TAG_INPUT_DEVICE | TAG_ALERTS_DEVICE
+        TAG_OUTPUT_DEVICE | TAG_INPUT_DEVICE | TAG_ALERTS_DEVICE | TAG_EQ_PRESET
     ) || (TAG_APP_REDIRECT..TAG_APP_FAVORITE).contains(&tag)
+        || (TAG_APP_EQ_PRESET..TAG_APP_EQ_BAND).contains(&tag)
 }
 
 fn raise_alert(alert: &NSAlert) {

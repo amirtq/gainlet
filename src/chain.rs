@@ -34,6 +34,7 @@ use objc2_core_audio::{
 use objc2_core_audio_types::{AudioBufferList, AudioTimeStamp};
 
 use crate::audio::prefer_buffer_size;
+use crate::eq::{BANDS, EqCoeffs, EqRuntime, EqState};
 
 static NEXT_UID: AtomicU64 = AtomicU64::new(1);
 
@@ -43,13 +44,74 @@ struct SharedGain {
     applied: UnsafeCell<f32>,
 }
 
-unsafe impl Sync for SharedGain {}
+struct SharedEq {
+    /// Even while stable, odd while the main thread is writing `coeffs`.
+    seq: AtomicU32,
+    coeffs: UnsafeCell<EqCoeffs>,
+    rate_bits: AtomicU32,
+    was_bypass: AtomicU32,
+    reset: std::sync::atomic::AtomicBool,
+    state: UnsafeCell<EqState>,
+}
+
+struct AudioState {
+    gain: SharedGain,
+    eq: SharedEq,
+}
+
+unsafe impl Sync for AudioState {}
+
+impl SharedEq {
+    fn new() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            coeffs: UnsafeCell::new(EqCoeffs::design(&[0.0; BANDS], 48_000.0)),
+            rate_bits: AtomicU32::new(0),
+            was_bypass: AtomicU32::new(1),
+            reset: std::sync::atomic::AtomicBool::new(true),
+            state: UnsafeCell::new(EqState::new()),
+        }
+    }
+
+    fn publish(&self, bands: &[f32; BANDS], sample_rate: f32) {
+        let coeffs = EqCoeffs::design(bands, sample_rate);
+        let previous = f32::from_bits(self.rate_bits.load(Ordering::Acquire));
+        let was_bypass = self.was_bypass.load(Ordering::Acquire) != 0;
+        let rate_changed = (previous - sample_rate).abs() > 1.0;
+        let engage = !coeffs.bypass && (was_bypass || rate_changed || previous == 0.0);
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(1), Ordering::Release);
+        unsafe { *self.coeffs.get() = coeffs };
+        self.rate_bits
+            .store(sample_rate.to_bits(), Ordering::Relaxed);
+        self.was_bypass
+            .store(u32::from(coeffs.bypass), Ordering::Relaxed);
+        if engage {
+            self.reset.store(true, Ordering::Relaxed);
+        }
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    fn load(&self) -> EqCoeffs {
+        loop {
+            let start = self.seq.load(Ordering::Acquire);
+            if start & 1 != 0 {
+                continue;
+            }
+            let coeffs = unsafe { *self.coeffs.get() };
+            let end = self.seq.load(Ordering::Acquire);
+            if start == end {
+                return coeffs;
+            }
+        }
+    }
+}
 
 pub struct AppChain {
     tap: ProcessTap,
     device_id: AudioObjectID,
     proc_id: Option<AudioDeviceIOProcID>,
-    gain: Box<SharedGain>,
+    audio: Box<AudioState>,
 }
 
 impl AppChain {
@@ -58,6 +120,7 @@ impl AppChain {
         name: &str,
         device_uid: &str,
         gain: f32,
+        eq: &[f32; BANDS],
     ) -> Result<Self, String> {
         if processes.is_empty() {
             return Err("no audio process for this app".to_string());
@@ -73,16 +136,20 @@ impl AppChain {
             tap,
             device_id: 0,
             proc_id: None,
-            gain: Box::new(SharedGain {
-                target: AtomicU32::new(gain.clamp(0.0, 1.5).to_bits()),
-                applied: UnsafeCell::new(gain.clamp(0.0, 1.5)),
+            audio: Box::new(AudioState {
+                gain: SharedGain {
+                    target: AtomicU32::new(gain.clamp(0.0, 1.5).to_bits()),
+                    applied: UnsafeCell::new(gain.clamp(0.0, 1.5)),
+                },
+                eq: SharedEq::new(),
             }),
         };
         chain.device_id = create_aggregate(name, device_uid, chain.tap.uid())?;
         prefer_buffer_size(chain.device_id);
         ensure_float_output(chain.device_id)?;
+        chain.set_eq(eq, output_sample_rate(chain.device_id));
 
-        let client = chain.gain.as_mut() as *mut SharedGain as *mut std::ffi::c_void;
+        let client = chain.audio.as_mut() as *mut AudioState as *mut std::ffi::c_void;
         let mut proc_id: AudioDeviceIOProcID = None;
         let status = unsafe {
             AudioDeviceCreateIOProcID(
@@ -107,9 +174,23 @@ impl AppChain {
     }
 
     pub fn set_gain(&self, gain: f32) {
-        self.gain
+        self.audio
+            .gain
             .target
             .store(gain.clamp(0.0, 1.5).to_bits(), Ordering::Release);
+    }
+
+    pub fn set_eq(&self, bands: &[f32; BANDS], sample_rate: f32) {
+        let rate = if sample_rate.is_finite() && sample_rate >= 8_000.0 {
+            sample_rate
+        } else {
+            48_000.0
+        };
+        self.audio.eq.publish(bands, rate);
+    }
+
+    pub fn sample_rate(&self) -> f32 {
+        output_sample_rate(self.device_id)
     }
 }
 
@@ -200,6 +281,25 @@ fn create_aggregate(name: &str, device_uid: &str, tap_uid: &str) -> Result<Audio
 
 fn cf_key(key: &CStr) -> CFString {
     CFString::new(&key.to_string_lossy())
+}
+
+fn output_sample_rate(device_id: AudioObjectID) -> f32 {
+    let device = AudioObject::<Device>::from(device_id);
+    let Ok(streams) = device.streams_with_scope(Scope::Output) else {
+        return 48_000.0;
+    };
+    let Some(stream) = streams.first() else {
+        return 48_000.0;
+    };
+    let Ok(format) = stream.get_property(STREAM_VIRTUAL_FORMAT) else {
+        return 48_000.0;
+    };
+    let rate = format.sample_rate() as f32;
+    if rate.is_finite() && rate >= 8_000.0 {
+        rate
+    } else {
+        48_000.0
+    }
 }
 
 fn ensure_float_output(device_id: AudioObjectID) -> Result<(), String> {
@@ -295,9 +395,13 @@ unsafe extern "C-unwind" fn io_callback(
     if client.is_null() {
         return 0;
     }
-    let gain = unsafe { &*(client as *const SharedGain) };
-    let target = f32::from_bits(gain.target.load(Ordering::Acquire));
-    let start = unsafe { *gain.applied.get() };
+    let audio = unsafe { &*(client as *const AudioState) };
+    let target = f32::from_bits(audio.gain.target.load(Ordering::Acquire));
+    let start = unsafe { *audio.gain.applied.get() };
+    let coeffs = audio.eq.load();
+    if audio.eq.reset.swap(false, Ordering::AcqRel) {
+        unsafe { (*audio.eq.state.get()).clear() };
+    }
 
     let input = unsafe { input.as_ref() };
     let output = unsafe { output.as_ref() };
@@ -310,7 +414,7 @@ unsafe extern "C-unwind" fn io_callback(
         !buffer.mData.is_null() && buffer.mNumberChannels > 0 && buffer.mDataByteSize >= 4
     });
     let Some(tap) = tap else {
-        unsafe { *gain.applied.get() = target };
+        unsafe { *audio.gain.applied.get() = target };
         return 0;
     };
 
@@ -345,8 +449,14 @@ unsafe extern "C-unwind" fn io_callback(
         };
         used += 1;
     }
-    render_planes(&input_plane, &mut stack[..used], start, target);
-    unsafe { *gain.applied.get() = target };
+    let mut eq = if coeffs.bypass {
+        None
+    } else {
+        let state = unsafe { &mut *audio.eq.state.get() };
+        Some(EqRuntime::new(coeffs, state))
+    };
+    render_planes(&input_plane, &mut stack[..used], start, target, &mut eq);
+    unsafe { *audio.gain.applied.get() = target };
     0
 }
 
@@ -375,7 +485,13 @@ fn buffers(list: &AudioBufferList) -> &[objc2_core_audio_types::AudioBuffer] {
 ///
 /// A single mono output averages every input channel. Several mono buffers are
 /// treated as one channel each. Samples are clipped to full scale.
-fn render_planes(inputs: &[Plane], outputs: &mut [PlaneOut], start_gain: f32, end_gain: f32) {
+fn render_planes(
+    inputs: &[Plane],
+    outputs: &mut [PlaneOut],
+    start_gain: f32,
+    end_gain: f32,
+    eq: &mut Option<EqRuntime<'_>>,
+) {
     let in_channels: usize = inputs.iter().map(|plane| plane.channels).sum();
     if in_channels == 0 || outputs.is_empty() {
         return;
@@ -391,7 +507,9 @@ fn render_planes(inputs: &[Plane], outputs: &mut [PlaneOut], start_gain: f32, en
             let frames = output
                 .frames
                 .min(inputs.iter().map(|plane| plane.frames).min().unwrap_or(0));
-            write_channel(inputs, output, frames, source, false, start_gain, end_gain);
+            write_channel(
+                inputs, output, frames, source, false, start_gain, end_gain, eq,
+            );
         }
         return;
     }
@@ -402,7 +520,7 @@ fn render_planes(inputs: &[Plane], outputs: &mut [PlaneOut], start_gain: f32, en
             .min(inputs.iter().map(|plane| plane.frames).min().unwrap_or(0));
         let average = output.channels == 1 && in_channels > 1;
         if average {
-            write_channel(inputs, output, frames, 0, true, start_gain, end_gain);
+            write_channel(inputs, output, frames, 0, true, start_gain, end_gain, eq);
         } else {
             for channel in 0..output.channels {
                 let source = if channel < in_channels {
@@ -411,7 +529,7 @@ fn render_planes(inputs: &[Plane], outputs: &mut [PlaneOut], start_gain: f32, en
                     channel % in_channels
                 };
                 write_one(
-                    inputs, output, frames, channel, source, start_gain, end_gain,
+                    inputs, output, frames, channel, source, start_gain, end_gain, eq,
                 );
             }
         }
@@ -426,6 +544,7 @@ fn write_channel(
     average: bool,
     start_gain: f32,
     end_gain: f32,
+    eq: &mut Option<EqRuntime<'_>>,
 ) {
     let in_channels: usize = inputs.iter().map(|plane| plane.channels).sum();
     for frame in 0..frames {
@@ -433,11 +552,11 @@ fn write_channel(
         let sample = if average {
             let mut sum = 0.0;
             for channel in 0..in_channels {
-                sum += read(inputs, frame, channel);
+                sum += shape(eq, channel, read(inputs, frame, channel));
             }
             sum / in_channels as f32
         } else {
-            read(inputs, frame, source)
+            shape(eq, source, read(inputs, frame, source))
         };
         write(output, frame, 0, sample * gain);
     }
@@ -451,10 +570,19 @@ fn write_one(
     source: usize,
     start_gain: f32,
     end_gain: f32,
+    eq: &mut Option<EqRuntime<'_>>,
 ) {
     for frame in 0..frames {
         let gain = ramp(start_gain, end_gain, frame, frames);
-        write(output, frame, dest, read(inputs, frame, source) * gain);
+        let sample = shape(eq, source, read(inputs, frame, source));
+        write(output, frame, dest, sample * gain);
+    }
+}
+
+fn shape(eq: &mut Option<EqRuntime<'_>>, channel: usize, sample: f32) -> f32 {
+    match eq {
+        Some(eq) => eq.apply(channel, sample),
+        None => sample,
     }
 }
 
@@ -507,7 +635,7 @@ mod tests {
             channels: 2,
             frames: 2,
         }];
-        render_planes(&inputs, &mut outputs, 1.0, 1.0);
+        render_planes(&inputs, &mut outputs, 1.0, 1.0, &mut None);
         assert_eq!(output, input);
     }
 
@@ -525,7 +653,7 @@ mod tests {
             channels: 2,
             frames: 1,
         }];
-        render_planes(&inputs, &mut outputs, 0.5, 0.5);
+        render_planes(&inputs, &mut outputs, 0.5, 0.5, &mut None);
         assert_eq!(output[0], 0.25);
         assert_eq!(output[1], 1.0);
     }
@@ -544,7 +672,7 @@ mod tests {
             channels: 1,
             frames: 1,
         }];
-        render_planes(&inputs, &mut outputs, 1.0, 1.0);
+        render_planes(&inputs, &mut outputs, 1.0, 1.0, &mut None);
         assert!((output[0] - 0.4).abs() < 1e-6);
     }
 
@@ -570,7 +698,7 @@ mod tests {
                 frames: 1,
             },
         ];
-        render_planes(&inputs, &mut outputs, 1.0, 1.0);
+        render_planes(&inputs, &mut outputs, 1.0, 1.0, &mut None);
         assert!((left[0] - 0.2).abs() < 1e-6);
         assert!((right[0] - 0.8).abs() < 1e-6);
     }
