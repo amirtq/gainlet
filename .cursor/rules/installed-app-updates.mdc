@@ -1,0 +1,25 @@
+---
+description: Never replace the installed Gainlet app; it updates only from GitHub Releases
+alwaysApply: true
+---
+
+# Installed app updates from GitHub
+
+The copy at `/Applications/Gainlet.app` updates itself from GitHub Releases. A local build does not.
+
+After every build, leave the installed app alone. Do not quit it, kill it, relaunch it, or copy a new bundle over it. `dist/Gainlet.app` from `scripts/gainlet.sh` is a build artifact only.
+
+A new build reaches the Mac only when `Gainlet-macos.zip` is on a GitHub Release and the installed app updates itself.
+
+An earlier yes does not carry forward. Replace or relaunch the installed app only when Amir explicitly approves that specific case in the current request.
+
+```bash
+# Bad: installing the build you just made
+pkill -x gainlet
+rm -rf /Applications/Gainlet.app
+ditto dist/Gainlet.app /Applications/Gainlet.app
+open /Applications/Gainlet.app
+
+# Good: build locally, leave /Applications/Gainlet.app untouched
+./scripts/gainlet.sh --no-open
+```
