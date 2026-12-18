@@ -34,6 +34,7 @@ const TAG_ALERTS_DEVICE: isize = 14;
 const TAG_MUTE: isize = 15;
 const TAG_QUIT: isize = 50;
 const TAG_UPDATE: isize = 51;
+const TAG_MANAGE_APPS: isize = 52;
 const TAG_APP_GAIN: isize = 1000;
 const TAG_APP_REDIRECT: isize = 2000;
 const TAG_APP_FAVORITE: isize = 3000;
@@ -435,7 +436,11 @@ impl Controller {
     }
 
     fn on_tick(&self) {
-        self.ivars().engine.borrow_mut().refresh_if_due();
+        {
+            let mut engine = self.ivars().engine.borrow_mut();
+            engine.refresh_if_due();
+            engine.prune_removed(app_still_installed);
+        }
         {
             let mut updater = self.ivars().updater.borrow_mut();
             updater.check_if_due();
@@ -492,6 +497,10 @@ impl Controller {
                 UpdateState::Checking | UpdateState::Downloading(_) => {}
                 _ => updater.check(true),
             }
+            return;
+        }
+        if tag == TAG_MANAGE_APPS {
+            self.manage_apps();
             return;
         }
         if tag == TAG_MUTE {
@@ -851,7 +860,89 @@ impl Controller {
             let empty = secondary_label(mtm, "Apps show up here after they play audio.");
             parts.apps.addArrangedSubview(&*empty);
         }
+        let manage = push_button(mtm, "Manage Apps…", TAG_MANAGE_APPS, target);
+        parts.apps.addArrangedSubview(&manage);
         *self.ivars().rows.borrow_mut() = rows;
+    }
+
+    fn manage_apps(&self) {
+        let quiet: Vec<(String, String)> = {
+            let engine = self.ivars().engine.borrow();
+            engine
+                .snapshot()
+                .apps
+                .iter()
+                .filter(|app| !app.playing)
+                .map(|app| (app.key.clone(), app.name.clone()))
+                .collect()
+        };
+        if quiet.is_empty() {
+            self.tell(
+                "Nothing to remove",
+                "Every app in the list is playing right now.",
+            );
+            return;
+        }
+        let mtm = self.mtm();
+        let stack =
+            NSStackView::stackViewWithViews(&objc2_foundation::NSArray::from_slice(&[]), mtm);
+        stack.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+        stack.setAlignment(NSLayoutAttribute::Leading);
+        stack.setSpacing(4.0);
+        let mut boxes = Vec::new();
+        for (_key, name) in &quiet {
+            let button = checkbox(mtm, name, 0, self);
+            stack.addArrangedSubview(&button);
+            boxes.push(button);
+        }
+        let height = (quiet.len() as f64 * 26.0).clamp(26.0, 280.0);
+        let scroll: Retained<NSScrollView> = unsafe {
+            msg_send![NSScrollView::alloc(mtm), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(360.0, height))]
+        };
+        scroll.setHasVerticalScroller(true);
+        scroll.setDrawsBackground(false);
+        unsafe {
+            let _: () = msg_send![&*stack, setTranslatesAutoresizingMaskIntoConstraints: false];
+        }
+        scroll.setDocumentView(Some(&stack));
+        let clip = scroll.contentView();
+        stack
+            .topAnchor()
+            .constraintEqualToAnchor(&clip.topAnchor())
+            .setActive(true);
+        stack
+            .leadingAnchor()
+            .constraintEqualToAnchor(&clip.leadingAnchor())
+            .setActive(true);
+        stack
+            .trailingAnchor()
+            .constraintEqualToAnchor(&clip.trailingAnchor())
+            .setActive(true);
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(ns_string!("Manage Apps"));
+        alert.setInformativeText(ns_string!(
+            "Remove apps that are not playing. They come back if they play again."
+        ));
+        alert.setAccessoryView(Some(&scroll));
+        alert.addButtonWithTitle(ns_string!("Remove"));
+        alert.addButtonWithTitle(ns_string!("Cancel"));
+        raise_alert(&alert);
+        if alert.runModal() != 1000 {
+            return;
+        }
+        let selected: Vec<String> = quiet
+            .into_iter()
+            .zip(boxes)
+            .filter(|(_, button)| button.state() == 1)
+            .map(|((key, _), _)| key)
+            .collect();
+        if selected.is_empty() {
+            return;
+        }
+        let mut engine = self.ivars().engine.borrow_mut();
+        for key in selected {
+            engine.forget_app(&key);
+        }
     }
 }
 
@@ -956,6 +1047,23 @@ fn inherit_title(inherit: bool, general_preset: &str, own_preset: &str) -> Strin
     } else {
         format!("Own {name}")
     }
+}
+
+fn app_still_installed(key: &str, bundle_path: Option<&str>) -> bool {
+    if key.starts_with("proc:") {
+        return true;
+    }
+    if let Some(path) = bundle_path {
+        if std::path::Path::new(path).exists() {
+            return true;
+        }
+    }
+    if key.contains('.') {
+        return NSWorkspace::sharedWorkspace()
+            .URLForApplicationWithBundleIdentifier(&NSString::from_str(key))
+            .is_some();
+    }
+    true
 }
 
 fn preset_id(index: isize) -> Option<&'static str> {

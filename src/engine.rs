@@ -71,12 +71,30 @@ impl Engine {
     pub fn refresh(&mut self) {
         self.last_refresh = Instant::now();
         self.apps = list_apps(&self.system);
+        self.remember_playing();
         self.reconcile();
         self.publish();
         if self.dirty {
             self.store.save();
             self.dirty = false;
         }
+    }
+
+    /// Removes remembered apps whose bundle is gone from the Mac.
+    pub fn prune_removed(&mut self, keep: impl FnMut(&str, Option<&str>) -> bool) {
+        let before = self.store.remembered().count();
+        self.store.prune_missing(keep);
+        if self.store.remembered().count() != before {
+            self.reconcile();
+            self.publish();
+        }
+    }
+
+    pub fn forget_app(&mut self, key: &str) {
+        self.running.remove(key);
+        self.store.forget(key);
+        self.reconcile();
+        self.publish();
     }
 
     pub fn set_output_volume(&mut self, volume: f32) {
@@ -273,7 +291,7 @@ impl Engine {
         let apps = self.apps.clone();
         for app in apps {
             let pref = self.store.pref(&app.key);
-            if !pref.needs_capture(self.store.general()) || app.process_ids.is_empty() {
+            if !self.wants_tap(&app) {
                 continue;
             }
             let device = pref
@@ -290,12 +308,31 @@ impl Engine {
     }
 
     fn should_capture(&self, key: &str) -> bool {
-        let pref = self.store.pref(key);
-        pref.needs_capture(self.store.general())
-            && self
-                .apps
-                .iter()
-                .any(|app| app.key == key && !app.process_ids.is_empty())
+        self.apps
+            .iter()
+            .find(|app| app.key == key)
+            .is_some_and(|app| self.wants_tap(app))
+    }
+
+    fn wants_tap(&self, app: &TrackedApp) -> bool {
+        if app.process_ids.is_empty() {
+            return false;
+        }
+        let pref = self.store.pref(&app.key);
+        let shaped = !pref.effective_eq(self.store.general()).is_flat();
+        pref.has_own_processing() || (app.playing && shaped)
+    }
+
+    fn remember_playing(&mut self) {
+        let playing: Vec<_> = self
+            .apps
+            .iter()
+            .filter(|app| app.playing)
+            .map(|app| (app.key.clone(), app.name.clone(), app.bundle_path.clone()))
+            .collect();
+        for (key, name, path) in playing {
+            self.store.remember(&key, &name, path);
+        }
     }
 
     fn sync_running(&mut self, app: &TrackedApp, device: &str, gain: f32, bands: [f32; BANDS]) {
@@ -404,11 +441,7 @@ impl Engine {
         let mut apps = Vec::new();
         for app in &self.apps {
             let pref = self.store.pref(&app.key);
-            if !(app.playing
-                || app.in_applications
-                || pref.favorite
-                || pref.needs_capture(self.store.general()))
-            {
+            if !(app.playing || self.store.is_remembered(&app.key) || pref.is_explicit()) {
                 continue;
             }
             apps.push(self.row(
@@ -419,11 +452,23 @@ impl Engine {
                 &pref,
             ));
         }
+        let remembered: Vec<_> = self
+            .store
+            .remembered()
+            .map(|(key, app)| (key.clone(), app.name.clone(), app.bundle_path.clone()))
+            .collect();
+        for (key, name, path) in remembered {
+            if apps.iter().any(|row| row.key == key) {
+                continue;
+            }
+            let pref = self.store.pref(&key);
+            apps.push(self.row(&key, &name, false, path.as_deref(), &pref));
+        }
         for (key, pref) in self.store.saved() {
             if apps.iter().any(|row| row.key == *key) {
                 continue;
             }
-            if !(pref.favorite || pref.needs_capture(self.store.general())) {
+            if !pref.is_explicit() {
                 continue;
             }
             let name = if pref.name.is_empty() {
@@ -496,6 +541,50 @@ impl Engine {
             eq_bands: pref.eq.bands,
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::listed_or_tapped;
+
+    #[test]
+    fn silent_daemons_stay_out_of_the_list_and_untapped() {
+        let (list, tap) = listed_or_tapped(false, false, false, true);
+        assert!(!list);
+        assert!(!tap);
+    }
+
+    #[test]
+    fn a_playing_app_is_listed_and_gets_the_general_eq() {
+        let (list, tap) = listed_or_tapped(true, false, false, true);
+        assert!(list);
+        assert!(tap);
+    }
+
+    #[test]
+    fn a_remembered_silent_app_stays_listed_without_a_tap() {
+        let (list, tap) = listed_or_tapped(false, true, false, true);
+        assert!(list);
+        assert!(!tap);
+    }
+
+    #[test]
+    fn an_app_with_its_own_gain_is_tapped_while_its_process_is_alive() {
+        let (list, tap) = listed_or_tapped(false, false, true, false);
+        assert!(list);
+        assert!(tap);
+    }
+}
+
+fn listed_or_tapped(
+    playing: bool,
+    remembered: bool,
+    own_processing: bool,
+    general_shaped: bool,
+) -> (bool, bool) {
+    let list = playing || remembered || own_processing;
+    let tap = own_processing || (playing && general_shaped);
+    (list, tap)
 }
 
 impl Drop for Engine {

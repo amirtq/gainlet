@@ -49,12 +49,16 @@ impl AppPref {
         if self.eq_inherit { general } else { &self.eq }
     }
 
-    /// A tap is only worth its CPU (and the menu-bar recording dot) when the
-    /// app is not playing straight through, untouched, to the default output.
-    pub fn needs_capture(&self, general: &EqCurve) -> bool {
+    /// Gain, redirect, or a curve of its own. The general equalizer does not count.
+    pub fn has_own_processing(&self) -> bool {
         self.redirect.is_some()
             || (self.gain - 1.0).abs() > 0.01
-            || !self.effective_eq(general).is_flat()
+            || !self.eq_inherit && !self.eq.is_flat()
+    }
+
+    /// The user changed this app, so it stays in the list across launches.
+    pub fn is_explicit(&self) -> bool {
+        self.favorite || !self.eq_inherit || self.has_own_processing()
     }
 
     fn is_stored_default(&self) -> bool {
@@ -66,12 +70,22 @@ impl AppPref {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RememberedApp {
+    pub name: String,
+    #[serde(default)]
+    pub bundle_path: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Store {
     #[serde(default)]
     apps: BTreeMap<String, AppPref>,
     #[serde(default)]
     general: EqCurve,
+    /// Apps that have played, kept until they are removed or uninstalled.
+    #[serde(default)]
+    remembered: BTreeMap<String, RememberedApp>,
 }
 
 impl Store {
@@ -97,6 +111,56 @@ impl Store {
 
     pub fn saved(&self) -> impl Iterator<Item = (&String, &AppPref)> {
         self.apps.iter()
+    }
+
+    pub fn is_remembered(&self, key: &str) -> bool {
+        self.remembered.contains_key(key)
+    }
+
+    pub fn remembered(&self) -> impl Iterator<Item = (&String, &RememberedApp)> {
+        self.remembered.iter()
+    }
+
+    pub fn remember(&mut self, key: &str, name: &str, bundle_path: Option<String>) {
+        let unchanged = self
+            .remembered
+            .get(key)
+            .is_some_and(|app| app.name == name && app.bundle_path == bundle_path);
+        if unchanged {
+            return;
+        }
+        self.remembered.insert(
+            key.to_string(),
+            RememberedApp {
+                name: name.to_string(),
+                bundle_path,
+            },
+        );
+        self.save();
+    }
+
+    pub fn forget(&mut self, key: &str) {
+        self.remembered.remove(key);
+        self.apps.remove(key);
+        self.save();
+    }
+
+    /// Drops remembered apps for which `keep` returns false, and their settings.
+    pub fn prune_missing(&mut self, mut keep: impl FnMut(&str, Option<&str>) -> bool) {
+        let gone: Vec<String> = self
+            .remembered
+            .iter()
+            .filter(|(key, app)| !keep(key, app.bundle_path.as_deref()))
+            .map(|(key, _)| key.clone())
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        for key in gone {
+            self.remembered.remove(&key);
+            self.apps.remove(&key);
+        }
+        self.save();
     }
 
     pub fn update(&mut self, key: &str, pref: AppPref) {

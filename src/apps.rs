@@ -19,7 +19,6 @@ pub struct TrackedApp {
     pub bundle_path: Option<String>,
     pub process_ids: Vec<u32>,
     pub playing: bool,
-    pub in_applications: bool,
 }
 
 pub fn list_apps(system: &AudioObject<System>) -> Vec<TrackedApp> {
@@ -48,7 +47,6 @@ pub fn list_apps(system: &AudioObject<System>) -> Vec<TrackedApp> {
                 bundle_path: raw.bundle_path,
                 process_ids: vec![raw.id],
                 playing: raw.playing,
-                in_applications: raw.in_applications,
             });
     }
 
@@ -67,7 +65,6 @@ struct RawProc {
     name: String,
     bundle_path: Option<String>,
     playing: bool,
-    in_applications: bool,
 }
 
 fn describe(process: &AudioObject<Process>, self_pid: i32) -> Option<RawProc> {
@@ -93,7 +90,6 @@ fn describe(process: &AudioObject<Process>, self_pid: i32) -> Option<RawProc> {
         name: owner.name,
         bundle_path: owner.bundle_path,
         playing,
-        in_applications: owner.in_applications,
     })
 }
 
@@ -101,7 +97,6 @@ struct Owner {
     key: String,
     name: String,
     bundle_path: Option<String>,
-    in_applications: bool,
 }
 
 fn owner_for_pid(pid: i32) -> Option<Owner> {
@@ -127,7 +122,6 @@ fn fallback_owner(pid: i32, bundle: &str) -> Option<Owner> {
             key: bundle.to_string(),
             name: bundle.rsplit('.').next().unwrap_or(bundle).to_string(),
             bundle_path: None,
-            in_applications: false,
         });
     }
     let path = process_path(pid)?;
@@ -139,7 +133,6 @@ fn fallback_owner(pid: i32, bundle: &str) -> Option<Owner> {
         key: format!("proc:{name}"),
         name,
         bundle_path: None,
-        in_applications: false,
     })
 }
 
@@ -166,7 +159,6 @@ fn owner_from_path(path: &Path) -> Option<Owner> {
         key: bundle_id,
         name,
         bundle_path: Some(app.to_string_lossy().into_owned()),
-        in_applications: in_applications(&app),
     })
 }
 
@@ -178,13 +170,6 @@ fn outermost_app(path: &Path) -> Option<PathBuf> {
         }
     }
     found
-}
-
-fn in_applications(path: &Path) -> bool {
-    let text = path.to_string_lossy();
-    text.starts_with("/Applications/")
-        || text.starts_with("/System/Applications/")
-        || text.contains("/Applications/")
 }
 
 fn is_terminal(bundle_id: &str) -> bool {
