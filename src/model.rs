@@ -1,0 +1,65 @@
+/// A Core Audio device the user can pick as an output, input, or alert device.
+#[derive(Clone, Debug)]
+pub struct DeviceInfo {
+    pub id: u32,
+    pub uid: String,
+    pub name: String,
+}
+
+/// One row in the application list.
+#[derive(Clone, Debug)]
+pub struct AppRow {
+    pub key: String,
+    pub name: String,
+    /// The app currently has an output stream running.
+    pub playing: bool,
+    /// Linear gain. `1.0` is unity, `1.5` is +50%, `0.0` is silence.
+    pub gain: f32,
+    /// Output device UID, or `None` to follow the system output.
+    pub redirect: Option<String>,
+    pub favorite: bool,
+    /// A process tap is live for this app.
+    pub captured: bool,
+}
+
+/// Everything the window draws, owned by the audio engine.
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub output_devices: Vec<DeviceInfo>,
+    pub input_devices: Vec<DeviceInfo>,
+    pub effects_devices: Vec<DeviceInfo>,
+    pub output_volume: f32,
+    pub output_muted: bool,
+    pub output_device: u32,
+    /// `0.0` is full left, `0.5` is centered, `1.0` is full right.
+    pub balance: f32,
+    pub balance_supported: bool,
+    pub input_volume: Option<f32>,
+    pub input_device: u32,
+    /// Alert / sound-effects volume, independent of the music volume.
+    pub effects_volume: f32,
+    pub effects_device: u32,
+    pub apps: Vec<AppRow>,
+    pub status: String,
+}
+
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self {
+            output_devices: Vec::new(),
+            input_devices: Vec::new(),
+            effects_devices: Vec::new(),
+            output_volume: 1.0,
+            output_muted: false,
+            output_device: 0,
+            balance: 0.5,
+            balance_supported: false,
+            input_volume: None,
+            input_device: 0,
+            effects_volume: 1.0,
+            effects_device: 0,
+            apps: Vec::new(),
+            status: "Starting…".to_string(),
+        }
+    }
+}
