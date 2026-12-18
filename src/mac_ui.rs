@@ -6,11 +6,12 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor, NSControl,
-    NSEvent, NSFont, NSLayoutAttribute, NSLayoutConstraintOrientation, NSLayoutPriorityDefaultLow,
-    NSLayoutPriorityRequired, NSPopUpButton, NSScreen, NSScrollView, NSSlider, NSStackView,
-    NSStackViewDistribution, NSTextAlignment, NSTextField, NSUserInterfaceLayoutOrientation,
-    NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSAlert, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor,
+    NSControl, NSEvent, NSFont, NSLayoutAttribute, NSLayoutConstraintOrientation,
+    NSLayoutPriorityDefaultLow, NSLayoutPriorityRequired, NSPopUpButton, NSScreen, NSScrollView,
+    NSSlider, NSStackView, NSStackViewDistribution, NSStackViewGravity, NSStatusWindowLevel,
+    NSTextAlignment, NSTextField, NSUserInterfaceLayoutOrientation, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
     MainThreadMarker, NSEdgeInsets, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
@@ -19,7 +20,7 @@ use objc2_foundation::{
 
 use crate::menu_bar::MenuBar;
 use crate::model::{DeviceInfo, Snapshot};
-use crate::update::{UpdateState, Updater, VERSION};
+use crate::update::{UpdateNotice, UpdateState, Updater, VERSION};
 
 const TAG_OUTPUT: isize = 1;
 const TAG_BALANCE: isize = 2;
@@ -160,83 +161,117 @@ impl Controller {
         root.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
         root.setAlignment(NSLayoutAttribute::Leading);
         root.setSpacing(8.0);
-        root.setDistribution(NSStackViewDistribution::Fill);
+        root.setDistribution(NSStackViewDistribution::GravityAreas);
         root.setEdgeInsets(NSEdgeInsets {
-            top: 16.0,
+            top: 20.0,
             left: 20.0,
-            bottom: 16.0,
+            bottom: 20.0,
             right: 20.0,
         });
+        root.setContentHuggingPriority_forOrientation(
+            NSLayoutPriorityRequired,
+            NSLayoutConstraintOrientation::Vertical,
+        );
+        apps.setContentHuggingPriority_forOrientation(
+            NSLayoutPriorityRequired,
+            NSLayoutConstraintOrientation::Vertical,
+        );
 
         let status = secondary_label(mtm, "");
-        let update_button = push_button(mtm, "Update", TAG_UPDATE, target);
-        update_button.setHidden(true);
+        let update_button = push_button(mtm, "Check for Updates", TAG_UPDATE, target);
         let quit = push_button(mtm, "Quit", TAG_QUIT, target);
-        root.addArrangedSubview(&*row(
-            mtm,
-            vec![
-                stretch(status.clone()),
-                view_box(update_button.clone()),
-                view_box(quit),
-            ],
-        ));
-        root.addArrangedSubview(&*heading(mtm, "System"));
-        root.addArrangedSubview(&*row(
-            mtm,
-            vec![
-                as_view(label_box(mtm, "Output")),
-                view_box(output_slider.clone()),
-                view_box(output_percent.clone()),
-                view_box(mute.clone()),
-                view_box(output_devices.clone()),
-            ],
-        ));
-        root.addArrangedSubview(&*row(
-            mtm,
-            vec![
-                as_view(label_box(mtm, "Balance")),
-                as_view(fixed_label(mtm, "L")),
-                view_box(balance_slider.clone()),
-                as_view(fixed_label(mtm, "R")),
-                view_box(balance_value.clone()),
-            ],
-        ));
-        root.addArrangedSubview(&*row(
-            mtm,
-            vec![
-                as_view(label_box(mtm, "Input")),
-                view_box(input_slider.clone()),
-                view_box(input_percent.clone()),
-                view_box(input_devices.clone()),
-            ],
-        ));
-        root.addArrangedSubview(&*row(
-            mtm,
-            vec![
-                as_view(label_box(mtm, "Alerts")),
-                view_box(alerts_slider.clone()),
-                view_box(alerts_percent.clone()),
-                view_box(alerts_devices.clone()),
-            ],
-        ));
-        root.addArrangedSubview(&*heading(mtm, "Applications"));
-        root.addArrangedSubview(&*apps);
+        root.addView_inGravity(
+            &*row(
+                mtm,
+                vec![
+                    stretch(status.clone()),
+                    view_box(update_button.clone()),
+                    view_box(quit),
+                ],
+            ),
+            NSStackViewGravity::Top,
+        );
+        root.addView_inGravity(&*heading(mtm, "System"), NSStackViewGravity::Top);
+        root.addView_inGravity(
+            &*row(
+                mtm,
+                vec![
+                    as_view(label_box(mtm, "Output")),
+                    view_box(output_slider.clone()),
+                    view_box(output_percent.clone()),
+                    view_box(mute.clone()),
+                    view_box(output_devices.clone()),
+                ],
+            ),
+            NSStackViewGravity::Top,
+        );
+        root.addView_inGravity(
+            &*row(
+                mtm,
+                vec![
+                    as_view(label_box(mtm, "Balance")),
+                    as_view(fixed_label(mtm, "L")),
+                    view_box(balance_slider.clone()),
+                    as_view(fixed_label(mtm, "R")),
+                    view_box(balance_value.clone()),
+                ],
+            ),
+            NSStackViewGravity::Top,
+        );
+        root.addView_inGravity(
+            &*row(
+                mtm,
+                vec![
+                    as_view(label_box(mtm, "Input")),
+                    view_box(input_slider.clone()),
+                    view_box(input_percent.clone()),
+                    view_box(input_devices.clone()),
+                ],
+            ),
+            NSStackViewGravity::Top,
+        );
+        root.addView_inGravity(
+            &*row(
+                mtm,
+                vec![
+                    as_view(label_box(mtm, "Alerts")),
+                    view_box(alerts_slider.clone()),
+                    view_box(alerts_percent.clone()),
+                    view_box(alerts_devices.clone()),
+                ],
+            ),
+            NSStackViewGravity::Top,
+        );
+        root.addView_inGravity(&*heading(mtm, "Applications"), NSStackViewGravity::Top);
+        root.addView_inGravity(&*apps, NSStackViewGravity::Top);
 
         let footnote = secondary_label(mtm, &format!("Gainlet {VERSION}"));
-        root.addArrangedSubview(&*footnote);
+        root.addView_inGravity(&*footnote, NSStackViewGravity::Top);
 
         let scroll: Retained<NSScrollView> =
             unsafe { msg_send![NSScrollView::alloc(mtm), initWithFrame: NSRect::ZERO] };
         scroll.setHasVerticalScroller(true);
         scroll.setDrawsBackground(false);
         scroll.setAutohidesScrollers(true);
-        scroll.setDocumentView(Some(&*root));
         unsafe {
             let _: () = msg_send![&*root, setTranslatesAutoresizingMaskIntoConstraints: false];
         }
-        root.widthAnchor()
-            .constraintEqualToAnchor(&scroll.contentView().widthAnchor())
+        scroll.setDocumentView(Some(&*root));
+        let clip = scroll.contentView();
+        root.topAnchor()
+            .constraintEqualToAnchor(&clip.topAnchor())
             .setActive(true);
+        root.leadingAnchor()
+            .constraintEqualToAnchor(&clip.leadingAnchor())
+            .setActive(true);
+        root.trailingAnchor()
+            .constraintEqualToAnchor(&clip.trailingAnchor())
+            .setActive(true);
+        let bottom = root
+            .bottomAnchor()
+            .constraintEqualToAnchor(&clip.bottomAnchor());
+        bottom.setPriority(NSLayoutPriorityDefaultLow);
+        bottom.setActive(true);
 
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -252,6 +287,12 @@ impl Controller {
         };
         unsafe { window.setReleasedWhenClosed(false) };
         window.setTitle(ns_string!("Gainlet"));
+        window.setLevel(NSStatusWindowLevel);
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::MoveToActiveSpace
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        );
+        window.setHidesOnDeactivate(false);
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
         let content = window.contentView().expect("window content");
         scroll.setFrame(content.bounds());
@@ -313,12 +354,19 @@ impl Controller {
                 }
             }
         }
+        window.orderFrontRegardless();
         window.makeKeyAndOrderFront(None);
         NSApplication::sharedApplication(self.mtm()).activate();
     }
 
     fn on_tick(&self) {
         self.ivars().engine.borrow_mut().refresh_if_due();
+        {
+            let mut updater = self.ivars().updater.borrow_mut();
+            updater.check_if_due();
+            updater.poll();
+        }
+        self.present_notice();
         let install = {
             let mut updater = self.ivars().updater.borrow_mut();
             updater.poll();
@@ -341,7 +389,7 @@ impl Controller {
             .is_some_and(|menu| menu.take_click());
         if clicked {
             let window = &self.parts().window;
-            if window.isVisible() {
+            if window.isVisible() && window.isKeyWindow() {
                 window.orderOut(None);
             } else {
                 self.show();
@@ -357,7 +405,15 @@ impl Controller {
             return;
         }
         if tag == TAG_UPDATE {
-            self.ivars().updater.borrow_mut().start_download();
+            let mut updater = self.ivars().updater.borrow_mut();
+            match updater.state() {
+                UpdateState::Available(_)
+                | UpdateState::Failed {
+                    release: Some(_), ..
+                } => updater.start_download(),
+                UpdateState::Checking | UpdateState::Downloading(_) => {}
+                _ => updater.check(true),
+            }
             return;
         }
         if tag == TAG_MUTE {
@@ -497,13 +553,64 @@ impl Controller {
                 button.setHidden(false);
                 set_enabled(button, false);
             }
-            UpdateState::Failed { .. } => {
+            UpdateState::Checking => {
+                button.setTitle(ns_string!("Checking…"));
+                button.setHidden(false);
+                set_enabled(button, false);
+            }
+            UpdateState::Failed {
+                release: Some(_), ..
+            } => {
                 button.setTitle(ns_string!("Retry Update"));
                 button.setHidden(false);
                 set_enabled(button, true);
             }
-            UpdateState::Idle => button.setHidden(true),
+            UpdateState::Idle | UpdateState::Failed { release: None, .. } => {
+                button.setTitle(ns_string!("Check for Updates"));
+                button.setHidden(false);
+                set_enabled(button, true);
+            }
         }
+    }
+
+    fn present_notice(&self) {
+        let notice = self.ivars().updater.borrow_mut().take_notice();
+        match notice {
+            Some(UpdateNotice::Available(release)) => {
+                if self.ask_to_update(&release.version) {
+                    self.ivars().updater.borrow_mut().start_download();
+                }
+            }
+            Some(UpdateNotice::UpToDate) => self.tell(
+                "Gainlet is up to date",
+                &format!("Version {VERSION} is the latest release on GitHub."),
+            ),
+            Some(UpdateNotice::Error(message)) => {
+                self.tell("Couldn't check for updates", &message);
+            }
+            None => {}
+        }
+    }
+
+    fn ask_to_update(&self, version: &str) -> bool {
+        let alert = NSAlert::new(self.mtm());
+        alert.setMessageText(&NSString::from_str(&format!(
+            "Update Gainlet to {version}?"
+        )));
+        alert.setInformativeText(ns_string!(
+            "A newer release is on GitHub. Gainlet will quit, install it, and open again."
+        ));
+        alert.addButtonWithTitle(ns_string!("Update"));
+        alert.addButtonWithTitle(ns_string!("Later"));
+        alert.runModal() == 1000
+    }
+
+    fn tell(&self, title: &str, body: &str) {
+        let alert = NSAlert::new(self.mtm());
+        alert.setMessageText(&NSString::from_str(title));
+        alert.setInformativeText(&NSString::from_str(body));
+        alert.addButtonWithTitle(ns_string!("OK"));
+        alert.runModal();
     }
 
     fn sync_apps(&self, snapshot: &Snapshot, dragging: bool) {

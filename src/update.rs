@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -17,6 +17,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const ASSET_NAME: &str = "Gainlet-macos.zip";
 const LATEST: &str = "https://api.github.com/repos/amirtq/gainlet/releases/latest";
+const CHECK_INTERVAL: Duration = Duration::from_secs(2 * 60 * 60);
 
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -27,13 +28,27 @@ pub struct Release {
 #[derive(Clone, Debug)]
 pub enum UpdateState {
     Idle,
+    Checking,
     Available(Release),
     Downloading(Release),
-    Failed { release: Release, message: String },
+    Failed {
+        release: Option<Release>,
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum UpdateNotice {
+    Available(Release),
+    UpToDate,
+    Error(String),
 }
 
 enum Event {
-    Checked(Result<Option<Release>, String>),
+    Checked {
+        manual: bool,
+        result: Result<Option<Release>, String>,
+    },
     Downloaded(Result<PathBuf, String>),
 }
 
@@ -42,21 +57,54 @@ pub struct Updater {
     rx: Receiver<Event>,
     state: UpdateState,
     pending_install: Option<PathBuf>,
+    notice: Option<UpdateNotice>,
+    last_check: Instant,
+    busy: bool,
 }
 
 impl Updater {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
-        let updater = Self {
+        let mut updater = Self {
             tx: tx.clone(),
             rx,
             state: UpdateState::Idle,
             pending_install: None,
+            notice: None,
+            last_check: Instant::now(),
+            busy: false,
         };
-        thread::spawn(move || {
-            let _ = tx.send(Event::Checked(check_latest()));
-        });
+        updater.check(false);
         updater
+    }
+
+    /// Start a GitHub check. Manual checks can report that nothing is new.
+    pub fn check(&mut self, manual: bool) {
+        if self.busy || matches!(self.state, UpdateState::Downloading(_)) {
+            return;
+        }
+        self.busy = true;
+        self.last_check = Instant::now();
+        if manual {
+            self.state = UpdateState::Checking;
+        }
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(Event::Checked {
+                manual,
+                result: check_latest(),
+            });
+        });
+    }
+
+    pub fn check_if_due(&mut self) {
+        if self.last_check.elapsed() >= CHECK_INTERVAL {
+            self.check(false);
+        }
+    }
+
+    pub fn take_notice(&mut self) -> Option<UpdateNotice> {
+        self.notice.take()
     }
 
     pub fn state(&self) -> &UpdateState {
@@ -66,16 +114,39 @@ impl Updater {
     pub fn poll(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                Event::Checked(Ok(Some(release))) => self.state = UpdateState::Available(release),
-                Event::Checked(Ok(None) | Err(_)) => {
-                    if matches!(self.state, UpdateState::Idle) {
-                        self.state = UpdateState::Idle;
+                Event::Checked { manual, result } => {
+                    self.busy = false;
+                    if matches!(self.state, UpdateState::Downloading(_)) {
+                        continue;
+                    }
+                    match result {
+                        Ok(Some(release)) => {
+                            self.notice = Some(UpdateNotice::Available(release.clone()));
+                            self.state = UpdateState::Available(release);
+                        }
+                        Ok(None) => {
+                            self.state = UpdateState::Idle;
+                            if manual {
+                                self.notice = Some(UpdateNotice::UpToDate);
+                            }
+                        }
+                        Err(message) => {
+                            if manual {
+                                self.notice = Some(UpdateNotice::Error(message.clone()));
+                            }
+                            if matches!(self.state, UpdateState::Checking | UpdateState::Idle) {
+                                self.state = UpdateState::Idle;
+                            }
+                        }
                     }
                 }
                 Event::Downloaded(Ok(path)) => self.pending_install = Some(path),
                 Event::Downloaded(Err(message)) => {
                     if let Some(release) = self.release().cloned() {
-                        self.state = UpdateState::Failed { release, message };
+                        self.state = UpdateState::Failed {
+                            release: Some(release),
+                            message,
+                        };
                     }
                 }
             }
@@ -88,7 +159,10 @@ impl Updater {
 
     pub fn fail(&mut self, message: String) {
         if let Some(release) = self.release().cloned() {
-            self.state = UpdateState::Failed { release, message };
+            self.state = UpdateState::Failed {
+                release: Some(release),
+                message,
+            };
         }
     }
 
@@ -129,10 +203,14 @@ impl Updater {
 
     fn release(&self) -> Option<&Release> {
         match &self.state {
-            UpdateState::Available(release)
-            | UpdateState::Downloading(release)
-            | UpdateState::Failed { release, .. } => Some(release),
-            UpdateState::Idle => None,
+            UpdateState::Available(release) | UpdateState::Downloading(release) => Some(release),
+            UpdateState::Failed {
+                release: Some(release),
+                ..
+            } => Some(release),
+            UpdateState::Idle
+            | UpdateState::Checking
+            | UpdateState::Failed { release: None, .. } => None,
         }
     }
 }
