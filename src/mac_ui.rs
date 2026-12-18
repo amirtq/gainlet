@@ -3,19 +3,20 @@
 use std::cell::{Cell, OnceCell, RefCell};
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAlert, NSApplication, NSBackingStoreType, NSButton, NSColor, NSControl, NSEvent, NSFont,
-    NSLayoutAttribute, NSLayoutConstraintOrientation, NSLayoutPriorityDefaultLow,
-    NSLayoutPriorityRequired, NSPopUpButton, NSPopUpMenuWindowLevel, NSScreen, NSScrollView,
-    NSSlider, NSStackView, NSStackViewDistribution, NSStackViewGravity, NSStatusWindowLevel,
-    NSTextAlignment, NSTextField, NSUserInterfaceLayoutOrientation, NSView, NSWindow,
+    NSAlert, NSApplication, NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSControl,
+    NSEvent, NSFont, NSGlassEffectView, NSGlassEffectViewStyle, NSLayoutAttribute,
+    NSLayoutConstraintOrientation, NSLayoutPriorityDefaultLow, NSLayoutPriorityRequired,
+    NSPopUpButton, NSPopUpMenuWindowLevel, NSScreen, NSScrollView, NSSlider, NSStackView,
+    NSStackViewDistribution, NSStackViewGravity, NSStatusWindowLevel, NSTextAlignment, NSTextField,
+    NSTitlebarSeparatorStyle, NSUserInterfaceLayoutOrientation, NSView, NSWindow,
     NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSEdgeInsets, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
-    NSTimer, ns_string,
+    MainThreadMarker, NSEdgeInsets, NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect,
+    NSSize, NSString, NSTimer, ns_string,
 };
 
 use crate::menu_bar::MenuBar;
@@ -261,6 +262,9 @@ impl Controller {
         scroll.setHasVerticalScroller(true);
         scroll.setDrawsBackground(false);
         scroll.setAutohidesScrollers(true);
+        if liquid_glass_available() {
+            scroll.contentView().setDrawsBackground(false);
+        }
         unsafe {
             let _: () = msg_send![&*root, setTranslatesAutoresizingMaskIntoConstraints: false];
         }
@@ -281,14 +285,18 @@ impl Controller {
         bottom.setPriority(NSLayoutPriorityDefaultLow);
         bottom.setActive(true);
 
+        let mut style = NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Miniaturizable
+            | NSWindowStyleMask::Resizable;
+        if liquid_glass_available() {
+            style |= NSWindowStyleMask::FullSizeContentView;
+        }
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
                 NSWindow::alloc(mtm),
                 NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(740.0, 560.0)),
-                NSWindowStyleMask::Titled
-                    | NSWindowStyleMask::Closable
-                    | NSWindowStyleMask::Miniaturizable
-                    | NSWindowStyleMask::Resizable,
+                style,
                 NSBackingStoreType::Buffered,
                 false,
             )
@@ -303,23 +311,24 @@ impl Controller {
         window.setHidesOnDeactivate(false);
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
         let content = window.contentView().expect("window content");
+        let host: Retained<NSView> = if liquid_glass_available() {
+            mount_liquid_glass(mtm, &window, &content)
+        } else {
+            content.clone()
+        };
         unsafe {
             let _: () = msg_send![&*scroll, setTranslatesAutoresizingMaskIntoConstraints: false];
             let _: () = msg_send![&*footnote, setTranslatesAutoresizingMaskIntoConstraints: false];
         }
-        content.addSubview(&scroll);
-        content.addSubview(&footnote);
-        scroll
-            .topAnchor()
-            .constraintEqualToAnchor(&content.topAnchor())
-            .setActive(true);
+        host.addSubview(&scroll);
+        host.addSubview(&footnote);
         scroll
             .leadingAnchor()
-            .constraintEqualToAnchor(&content.leadingAnchor())
+            .constraintEqualToAnchor(&host.leadingAnchor())
             .setActive(true);
         scroll
             .trailingAnchor()
-            .constraintEqualToAnchor(&content.trailingAnchor())
+            .constraintEqualToAnchor(&host.trailingAnchor())
             .setActive(true);
         scroll
             .bottomAnchor()
@@ -327,12 +336,28 @@ impl Controller {
             .setActive(true);
         footnote
             .leadingAnchor()
-            .constraintEqualToAnchor_constant(&content.leadingAnchor(), margin)
+            .constraintEqualToAnchor_constant(&host.leadingAnchor(), margin)
             .setActive(true);
-        footnote
-            .bottomAnchor()
-            .constraintEqualToAnchor_constant(&content.bottomAnchor(), -12.0)
-            .setActive(true);
+        if liquid_glass_available() {
+            let guide = content.safeAreaLayoutGuide();
+            scroll
+                .topAnchor()
+                .constraintEqualToAnchor(&guide.topAnchor())
+                .setActive(true);
+            footnote
+                .bottomAnchor()
+                .constraintEqualToAnchor_constant(&guide.bottomAnchor(), -12.0)
+                .setActive(true);
+        } else {
+            scroll
+                .topAnchor()
+                .constraintEqualToAnchor(&host.topAnchor())
+                .setActive(true);
+            footnote
+                .bottomAnchor()
+                .constraintEqualToAnchor_constant(&host.bottomAnchor(), -12.0)
+                .setActive(true);
+        }
         window.center();
 
         self.ivars()
@@ -817,6 +842,9 @@ fn push_button(
         )
     };
     button.setTag(tag);
+    if liquid_glass_available() {
+        button.setBezelStyle(NSBezelStyle::Glass);
+    }
     button
 }
 
@@ -886,6 +914,61 @@ fn as_view<T: objc2::Message>(view: Retained<T>) -> Retained<NSView> {
 
 fn view_box<T: objc2::Message>(view: Retained<T>) -> Retained<NSView> {
     as_view(view)
+}
+
+fn liquid_glass_available() -> bool {
+    use_liquid_glass(
+        NSProcessInfo::processInfo()
+            .operatingSystemVersion()
+            .majorVersion,
+        AnyClass::get(c"NSGlassEffectView").is_some(),
+    )
+}
+
+fn use_liquid_glass(major: isize, class_present: bool) -> bool {
+    major >= 26 && class_present
+}
+
+fn mount_liquid_glass(
+    mtm: MainThreadMarker,
+    window: &NSWindow,
+    content: &NSView,
+) -> Retained<NSView> {
+    window.setTitlebarAppearsTransparent(true);
+    window.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
+    window.setOpaque(false);
+    window.setBackgroundColor(Some(&NSColor::clearColor()));
+    window.setHasShadow(true);
+
+    let glass = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::ZERO);
+    glass.setStyle(NSGlassEffectViewStyle::Regular);
+    glass.setCornerRadius(16.0);
+    let container: Retained<NSView> =
+        unsafe { msg_send![NSView::alloc(mtm), initWithFrame: NSRect::ZERO] };
+    unsafe {
+        let _: () = msg_send![&*glass, setTranslatesAutoresizingMaskIntoConstraints: false];
+        let _: () = msg_send![&*container, setTranslatesAutoresizingMaskIntoConstraints: false];
+    }
+    glass.setContentView(Some(&container));
+    content.addSubview(&glass);
+    pin_edges(&glass, content);
+    pin_edges(&container, &glass);
+    container
+}
+
+fn pin_edges(view: &NSView, parent: &NSView) {
+    view.topAnchor()
+        .constraintEqualToAnchor(&parent.topAnchor())
+        .setActive(true);
+    view.bottomAnchor()
+        .constraintEqualToAnchor(&parent.bottomAnchor())
+        .setActive(true);
+    view.leadingAnchor()
+        .constraintEqualToAnchor(&parent.leadingAnchor())
+        .setActive(true);
+    view.trailingAnchor()
+        .constraintEqualToAnchor(&parent.trailingAnchor())
+        .setActive(true);
 }
 
 fn keep_compact(view: &NSView) {
@@ -988,6 +1071,19 @@ fn raise_alert(alert: &NSAlert) {
 
 fn device_id(devices: &[DeviceInfo], index: isize) -> Option<u32> {
     devices.get(index as usize).map(|device| device.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::use_liquid_glass;
+
+    #[test]
+    fn liquid_glass_starts_at_macos_26_when_the_class_exists() {
+        assert!(!use_liquid_glass(15, true));
+        assert!(!use_liquid_glass(26, false));
+        assert!(use_liquid_glass(26, true));
+        assert!(use_liquid_glass(27, true));
+    }
 }
 
 fn balance_text(pan: f32) -> String {
