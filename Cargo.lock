@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "gainlet"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "core-foundation",
  "core-foundation-sys",

@@ -6,12 +6,12 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAlert, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor,
-    NSControl, NSEvent, NSFont, NSLayoutAttribute, NSLayoutConstraintOrientation,
-    NSLayoutPriorityDefaultLow, NSLayoutPriorityRequired, NSPopUpButton, NSPopUpMenuWindowLevel,
-    NSScreen, NSScrollView, NSSlider, NSStackView, NSStackViewDistribution, NSStackViewGravity,
-    NSStatusWindowLevel, NSTextAlignment, NSTextField, NSUserInterfaceLayoutOrientation, NSView,
-    NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
+    NSAlert, NSApplication, NSBackingStoreType, NSButton, NSColor, NSControl, NSEvent, NSFont,
+    NSLayoutAttribute, NSLayoutConstraintOrientation, NSLayoutPriorityDefaultLow,
+    NSLayoutPriorityRequired, NSPopUpButton, NSPopUpMenuWindowLevel, NSScreen, NSScrollView,
+    NSSlider, NSStackView, NSStackViewDistribution, NSStackViewGravity, NSStatusWindowLevel,
+    NSTextAlignment, NSTextField, NSUserInterfaceLayoutOrientation, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
     MainThreadMarker, NSEdgeInsets, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
@@ -181,6 +181,8 @@ impl Controller {
         let status = secondary_label(mtm, "");
         let update_button = push_button(mtm, "Check for Updates", TAG_UPDATE, target);
         let quit = push_button(mtm, "Quit", TAG_QUIT, target);
+        keep_compact(&update_button);
+        keep_compact(&quit);
         let header = row(
             mtm,
             vec![
@@ -253,7 +255,6 @@ impl Controller {
         root.addView_inGravity(&*apps, NSStackViewGravity::Top);
 
         let footnote = secondary_label(mtm, &format!("Gainlet {VERSION}"));
-        root.addView_inGravity(&*footnote, NSStackViewGravity::Top);
 
         let scroll: Retained<NSScrollView> =
             unsafe { msg_send![NSScrollView::alloc(mtm), initWithFrame: NSRect::ZERO] };
@@ -302,12 +303,36 @@ impl Controller {
         window.setHidesOnDeactivate(false);
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
         let content = window.contentView().expect("window content");
-        scroll.setFrame(content.bounds());
-        scroll.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable
-                | NSAutoresizingMaskOptions::ViewHeightSizable,
-        );
+        unsafe {
+            let _: () = msg_send![&*scroll, setTranslatesAutoresizingMaskIntoConstraints: false];
+            let _: () = msg_send![&*footnote, setTranslatesAutoresizingMaskIntoConstraints: false];
+        }
         content.addSubview(&scroll);
+        content.addSubview(&footnote);
+        scroll
+            .topAnchor()
+            .constraintEqualToAnchor(&content.topAnchor())
+            .setActive(true);
+        scroll
+            .leadingAnchor()
+            .constraintEqualToAnchor(&content.leadingAnchor())
+            .setActive(true);
+        scroll
+            .trailingAnchor()
+            .constraintEqualToAnchor(&content.trailingAnchor())
+            .setActive(true);
+        scroll
+            .bottomAnchor()
+            .constraintEqualToAnchor_constant(&footnote.topAnchor(), -4.0)
+            .setActive(true);
+        footnote
+            .leadingAnchor()
+            .constraintEqualToAnchor_constant(&content.leadingAnchor(), margin)
+            .setActive(true);
+        footnote
+            .bottomAnchor()
+            .constraintEqualToAnchor_constant(&content.bottomAnchor(), -12.0)
+            .setActive(true);
         window.center();
 
         self.ivars()
@@ -395,7 +420,9 @@ impl Controller {
             .is_some_and(|menu| menu.take_click());
         if clicked {
             let window = &self.parts().window;
-            if window.isVisible() && window.isKeyWindow() {
+            // A status-item click resigns key before this timer runs, so a
+            // visible panel closes even when it is no longer the key window.
+            if window.isVisible() {
                 window.orderOut(None);
             } else {
                 self.show();
@@ -859,6 +886,17 @@ fn as_view<T: objc2::Message>(view: Retained<T>) -> Retained<NSView> {
 
 fn view_box<T: objc2::Message>(view: Retained<T>) -> Retained<NSView> {
     as_view(view)
+}
+
+fn keep_compact(view: &NSView) {
+    view.setContentHuggingPriority_forOrientation(
+        NSLayoutPriorityRequired,
+        NSLayoutConstraintOrientation::Horizontal,
+    );
+    view.setContentCompressionResistancePriority_forOrientation(
+        NSLayoutPriorityRequired,
+        NSLayoutConstraintOrientation::Horizontal,
+    );
 }
 
 fn stretch(label: Retained<NSTextField>) -> Retained<NSView> {
