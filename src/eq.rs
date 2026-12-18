@@ -112,6 +112,14 @@ impl EqCurve {
     }
 }
 
+pub fn preset_label(id: &str) -> &'static str {
+    PRESETS
+        .iter()
+        .find(|preset| preset.id == id)
+        .map(|preset| preset.label)
+        .unwrap_or("Custom")
+}
+
 pub fn match_preset(bands: &[f32; BANDS]) -> &'static str {
     PRESETS
         .iter()

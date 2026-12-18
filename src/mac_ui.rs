@@ -19,7 +19,7 @@ use objc2_foundation::{
     NSSize, NSString, NSTimer, ns_string,
 };
 
-use crate::eq::{EqCurve, PRESETS, band_label};
+use crate::eq::{EqCurve, PRESETS, band_label, preset_label};
 use crate::menu_bar::MenuBar;
 use crate::model::{DeviceInfo, Snapshot};
 use crate::update::{UpdateNotice, UpdateState, Updater, VERSION};
@@ -757,6 +757,11 @@ impl Controller {
             set_text(&row.percent, &format!("{:.0}%", app.gain * 100.0));
             if !dragging {
                 row.inherit.setState(if app.eq_inherit { 1 } else { 0 });
+                row.inherit.setTitle(&NSString::from_str(&inherit_title(
+                    app.eq_inherit,
+                    &snapshot.general_preset,
+                    &app.eq_preset,
+                )));
                 row.eq_row.setHidden(app.eq_inherit);
                 select_preset(&row.eq_preset, &app.eq_preset);
                 for (band, slider) in row.eq_sliders.iter().enumerate() {
@@ -793,7 +798,13 @@ impl Controller {
             );
             star.setBordered(false);
             let speaker = speaker_mark(mtm, app.playing);
-            let inherit = checkbox(mtm, "General", TAG_APP_INHERIT + index as isize, target);
+            let inherit = checkbox(
+                mtm,
+                &inherit_title(app.eq_inherit, &snapshot.general_preset, &app.eq_preset),
+                TAG_APP_INHERIT + index as isize,
+                target,
+            );
+            keep_compact(&inherit);
             let name = body_label(mtm, &app.name);
             pin_width(&name, 130.0);
             let slider = slider(mtm, 0.0, 150.0, TAG_APP_GAIN + index as isize, target);
@@ -935,6 +946,15 @@ fn select_preset(popup: &NSPopUpButton, preset: &str) {
     .preset_index();
     if popup.indexOfSelectedItem() != index {
         popup.selectItemAtIndex(index);
+    }
+}
+
+fn inherit_title(inherit: bool, general_preset: &str, own_preset: &str) -> String {
+    let name = preset_label(if inherit { general_preset } else { own_preset });
+    if inherit {
+        format!("Inherits {name}")
+    } else {
+        format!("Own {name}")
     }
 }
 
@@ -1307,6 +1327,16 @@ mod tests {
         assert!(!use_liquid_glass(26, false));
         assert!(use_liquid_glass(26, true));
         assert!(use_liquid_glass(27, true));
+    }
+
+    #[test]
+    fn inherited_row_names_the_general_preset() {
+        assert_eq!(super::inherit_title(true, "rock", "jazz"), "Inherits Rock");
+        assert_eq!(super::inherit_title(false, "rock", "jazz"), "Own Jazz");
+        assert_eq!(
+            super::inherit_title(true, "custom", "normal"),
+            "Inherits Custom"
+        );
     }
 }
 
