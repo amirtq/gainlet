@@ -335,7 +335,13 @@ impl Engine {
             if !(app.playing || app.in_applications || pref.favorite || pref.needs_capture()) {
                 continue;
             }
-            apps.push(self.row(&app.key, &app.name, app.playing, &pref));
+            apps.push(self.row(
+                &app.key,
+                &app.name,
+                app.playing,
+                app.bundle_path.as_deref(),
+                &pref,
+            ));
         }
         for (key, pref) in self.store.saved() {
             if apps.iter().any(|row| row.key == *key) {
@@ -349,7 +355,7 @@ impl Engine {
             } else {
                 pref.name.clone()
             };
-            apps.push(self.row(key, &name, false, pref));
+            apps.push(self.row(key, &name, false, None, pref));
         }
         apps.sort_by(|a, b| {
             b.favorite
@@ -390,10 +396,18 @@ impl Engine {
         };
     }
 
-    fn row(&self, key: &str, name: &str, playing: bool, pref: &AppPref) -> AppRow {
+    fn row(
+        &self,
+        key: &str,
+        name: &str,
+        playing: bool,
+        bundle_path: Option<&str>,
+        pref: &AppPref,
+    ) -> AppRow {
         AppRow {
             key: key.to_string(),
             name: name.to_string(),
+            bundle_path: bundle_path.map(str::to_string),
             playing,
             gain: pref.gain,
             redirect: pref.redirect.clone(),

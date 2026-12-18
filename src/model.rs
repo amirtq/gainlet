@@ -11,6 +11,8 @@ pub struct DeviceInfo {
 pub struct AppRow {
     pub key: String,
     pub name: String,
+    /// Path of the `.app` bundle, when Gainlet could resolve one.
+    pub bundle_path: Option<String>,
     /// The app currently has an output stream running.
     pub playing: bool,
     /// Linear gain. `1.0` is unity, `1.5` is +50%, `0.0` is silence.

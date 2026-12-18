@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 pub struct TrackedApp {
     pub key: String,
     pub name: String,
+    pub bundle_path: Option<String>,
     pub process_ids: Vec<u32>,
     pub playing: bool,
     pub in_applications: bool,
@@ -37,10 +38,14 @@ pub fn list_apps(system: &AudioObject<System>) -> Vec<TrackedApp> {
             .and_modify(|app| {
                 app.process_ids.push(raw.id);
                 app.playing |= raw.playing;
+                if app.bundle_path.is_none() {
+                    app.bundle_path = raw.bundle_path.clone();
+                }
             })
             .or_insert(TrackedApp {
                 key: raw.key,
                 name: raw.name,
+                bundle_path: raw.bundle_path,
                 process_ids: vec![raw.id],
                 playing: raw.playing,
                 in_applications: raw.in_applications,
@@ -60,6 +65,7 @@ struct RawProc {
     id: u32,
     key: String,
     name: String,
+    bundle_path: Option<String>,
     playing: bool,
     in_applications: bool,
 }
@@ -85,6 +91,7 @@ fn describe(process: &AudioObject<Process>, self_pid: i32) -> Option<RawProc> {
         id: process.id(),
         key: owner.key,
         name: owner.name,
+        bundle_path: owner.bundle_path,
         playing,
         in_applications: owner.in_applications,
     })
@@ -93,6 +100,7 @@ fn describe(process: &AudioObject<Process>, self_pid: i32) -> Option<RawProc> {
 struct Owner {
     key: String,
     name: String,
+    bundle_path: Option<String>,
     in_applications: bool,
 }
 
@@ -118,6 +126,7 @@ fn fallback_owner(pid: i32, bundle: &str) -> Option<Owner> {
         return Some(Owner {
             key: bundle.to_string(),
             name: bundle.rsplit('.').next().unwrap_or(bundle).to_string(),
+            bundle_path: None,
             in_applications: false,
         });
     }
@@ -129,6 +138,7 @@ fn fallback_owner(pid: i32, bundle: &str) -> Option<Owner> {
     Some(Owner {
         key: format!("proc:{name}"),
         name,
+        bundle_path: None,
         in_applications: false,
     })
 }
@@ -155,6 +165,7 @@ fn owner_from_path(path: &Path) -> Option<Owner> {
     Some(Owner {
         key: bundle_id,
         name,
+        bundle_path: Some(app.to_string_lossy().into_owned()),
         in_applications: in_applications(&app),
     })
 }

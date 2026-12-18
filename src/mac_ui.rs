@@ -7,12 +7,12 @@ use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSApplication, NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSControl,
-    NSEvent, NSFont, NSGlassEffectView, NSGlassEffectViewStyle, NSLayoutAttribute,
-    NSLayoutConstraintOrientation, NSLayoutPriorityDefaultLow, NSLayoutPriorityRequired,
-    NSPopUpButton, NSPopUpMenuWindowLevel, NSScreen, NSScrollView, NSSlider, NSStackView,
-    NSStackViewDistribution, NSStackViewGravity, NSStatusWindowLevel, NSTextAlignment, NSTextField,
-    NSTitlebarSeparatorStyle, NSUserInterfaceLayoutOrientation, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
+    NSEvent, NSFont, NSGlassEffectView, NSGlassEffectViewStyle, NSImage, NSImageScaling,
+    NSImageView, NSLayoutAttribute, NSLayoutConstraintOrientation, NSLayoutPriorityDefaultLow,
+    NSLayoutPriorityRequired, NSPopUpButton, NSPopUpMenuWindowLevel, NSScreen, NSScrollView,
+    NSSlider, NSStackView, NSStackViewDistribution, NSStackViewGravity, NSStatusWindowLevel,
+    NSTextAlignment, NSTextField, NSTitlebarSeparatorStyle, NSUserInterfaceLayoutOrientation,
+    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     MainThreadMarker, NSEdgeInsets, NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect,
@@ -725,6 +725,7 @@ impl Controller {
         let target: &AnyObject = self;
         let mut rows = Vec::new();
         for (index, app) in snapshot.apps.iter().enumerate() {
+            let icon = app_icon(mtm, &app.key, app.bundle_path.as_deref());
             let star = push_button(
                 mtm,
                 if app.favorite { "★" } else { "☆" },
@@ -744,6 +745,7 @@ impl Controller {
                 vec![
                     view_box(star.clone()),
                     view_box(dot.clone()),
+                    view_box(icon),
                     view_box(name),
                     view_box(slider.clone()),
                     view_box(percent.clone()),
@@ -777,6 +779,38 @@ pub fn start(mtm: MainThreadMarker, menu: MenuBar) -> Session {
     Session {
         _controller: Controller::new(mtm, menu),
     }
+}
+
+fn app_icon(mtm: MainThreadMarker, key: &str, bundle_path: Option<&str>) -> Retained<NSImageView> {
+    let view = NSImageView::initWithFrame(NSImageView::alloc(mtm), NSRect::ZERO);
+    view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+    view.setImage(icon_for_app(key, bundle_path).as_deref());
+    pin_size(&view, 18.0);
+    view
+}
+
+fn icon_for_app(key: &str, bundle_path: Option<&str>) -> Option<Retained<NSImage>> {
+    let workspace = NSWorkspace::sharedWorkspace();
+    if let Some(path) = bundle_path.filter(|path| std::path::Path::new(path).exists()) {
+        return Some(workspace.iconForFile(&NSString::from_str(path)));
+    }
+    if key.starts_with("proc:") {
+        return None;
+    }
+    let url = workspace.URLForApplicationWithBundleIdentifier(&NSString::from_str(key))?;
+    let path = url.path()?;
+    Some(workspace.iconForFile(&path))
+}
+
+fn pin_size(view: &NSView, size: f64) {
+    pin_width(view, size);
+    view.heightAnchor()
+        .constraintEqualToConstant(size)
+        .setActive(true);
+    view.setContentHuggingPriority_forOrientation(
+        NSLayoutPriorityRequired,
+        NSLayoutConstraintOrientation::Vertical,
+    );
 }
 
 fn slider(
