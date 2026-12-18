@@ -38,6 +38,7 @@ const TAG_UPDATE: isize = 51;
 const TAG_MANAGE_APPS: isize = 52;
 const TAG_APP_GAIN: isize = 1000;
 const TAG_APP_REDIRECT: isize = 2000;
+const TAG_APP_INPUT: isize = 7000;
 const TAG_APP_FAVORITE: isize = 3000;
 const TAG_EQ_PRESET: isize = 60;
 const TAG_EQ_BAND: isize = 70;
@@ -53,6 +54,7 @@ struct AppRowUi {
     slider: Retained<NSSlider>,
     percent: Retained<NSTextField>,
     redirect: Retained<NSPopUpButton>,
+    input_redirect: Retained<NSPopUpButton>,
     inherit: Retained<NSButton>,
     eq_preset: Retained<NSPopUpButton>,
     eq_sliders: Vec<Retained<NSSlider>>,
@@ -157,7 +159,7 @@ impl Controller {
         let output_percent = percent_label(mtm);
         let output_devices = popup(mtm, TAG_OUTPUT_DEVICE, target);
         let mute = checkbox(mtm, "Mute", TAG_MUTE, target);
-        let follow_new = checkbox(mtm, "Follow new devices", TAG_FOLLOW_NEW, target);
+        let follow_new = checkbox(mtm, "Switch to new output", TAG_FOLLOW_NEW, target);
         let balance_slider = slider(mtm, 0.0, 100.0, TAG_BALANCE, target);
         let balance_value = balance_label(mtm);
         let input_slider = slider(mtm, 0.0, 100.0, TAG_INPUT, target);
@@ -597,6 +599,22 @@ impl Controller {
                     engine.set_app_redirect(&key, redirect);
                 }
             }
+            tag if (TAG_APP_INPUT..TAG_APP_INPUT + 1000).contains(&tag) => {
+                let index = (tag - TAG_APP_INPUT) as usize;
+                let choice = value as usize;
+                if let Some(key) = engine.snapshot().apps.get(index).map(|app| app.key.clone()) {
+                    let input = if choice == 0 {
+                        None
+                    } else {
+                        engine
+                            .snapshot()
+                            .input_devices
+                            .get(choice - 1)
+                            .map(|device| device.uid.clone())
+                    };
+                    engine.set_app_input(&key, input);
+                }
+            }
             tag if tag >= TAG_APP_FAVORITE => {
                 let index = (tag - TAG_APP_FAVORITE) as usize;
                 if let Some(app) = engine.snapshot().apps.get(index) {
@@ -796,9 +814,13 @@ impl Controller {
                 }
             }
             if !dragging {
-                let index = redirect_index(&snapshot.output_devices, app.redirect.as_deref());
-                if row.redirect.indexOfSelectedItem() != index {
-                    row.redirect.selectItemAtIndex(index);
+                let output = redirect_index(&snapshot.output_devices, app.redirect.as_deref());
+                if row.redirect.indexOfSelectedItem() != output {
+                    row.redirect.selectItemAtIndex(output);
+                }
+                let input = redirect_index(&snapshot.input_devices, app.input_redirect.as_deref());
+                if row.input_redirect.indexOfSelectedItem() != input {
+                    row.input_redirect.selectItemAtIndex(input);
                 }
             }
         }
@@ -836,8 +858,15 @@ impl Controller {
             pin_width(&name, 130.0);
             let slider = slider(mtm, 0.0, 150.0, TAG_APP_GAIN + index as isize, target);
             let percent = percent_label(mtm);
-            let redirect = popup(mtm, TAG_APP_REDIRECT + index as isize, target);
+            let redirect = device_popup(mtm, TAG_APP_REDIRECT + index as isize, target);
+            let input_redirect = device_popup(mtm, TAG_APP_INPUT + index as isize, target);
             fill_redirect(&redirect, &snapshot.output_devices, app.redirect.as_deref());
+            fill_redirect(
+                &input_redirect,
+                &snapshot.input_devices,
+                app.input_redirect.as_deref(),
+            );
+            let devices = device_pair(mtm, redirect.clone(), input_redirect.clone());
             let line = row(
                 mtm,
                 vec![
@@ -848,7 +877,7 @@ impl Controller {
                     view_box(inherit.clone()),
                     view_box(slider.clone()),
                     view_box(percent.clone()),
-                    view_box(redirect.clone()),
+                    devices,
                 ],
             );
             let (eq_preset, eq_sliders, eq_row) = eq_strip(
@@ -867,6 +896,7 @@ impl Controller {
                 slider,
                 percent,
                 redirect,
+                input_redirect,
                 inherit,
                 eq_preset,
                 eq_sliders,
@@ -1237,6 +1267,12 @@ fn secondary_label(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
     label
 }
 
+fn side_label(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
+    let label = secondary_label(mtm, text);
+    pin_width(&label, 28.0);
+    label
+}
+
 fn fixed_label(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
     let label = secondary_label(mtm, text);
     pin_width(&label, 16.0);
@@ -1405,9 +1441,38 @@ fn fill_popup(button: &NSPopUpButton, devices: &[DeviceInfo], selected: u32, dra
     }
 }
 
+fn device_popup(mtm: MainThreadMarker, tag: isize, target: &AnyObject) -> Retained<NSPopUpButton> {
+    let popup =
+        NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, false);
+    wire(&popup, tag, target);
+    pin_width(&popup, 168.0);
+    popup
+}
+
+fn device_pair(
+    mtm: MainThreadMarker,
+    output: Retained<NSPopUpButton>,
+    input: Retained<NSPopUpButton>,
+) -> Retained<NSView> {
+    let output_row = as_view(row(
+        mtm,
+        vec![as_view(side_label(mtm, "Out")), view_box(output)],
+    ));
+    let input_row = as_view(row(
+        mtm,
+        vec![as_view(side_label(mtm, "In")), view_box(input)],
+    ));
+    let rows = [&*output_row, &*input_row];
+    let pair = NSStackView::stackViewWithViews(&objc2_foundation::NSArray::from_slice(&rows), mtm);
+    pair.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+    pair.setAlignment(NSLayoutAttribute::Leading);
+    pair.setSpacing(2.0);
+    as_view(pair)
+}
+
 fn fill_redirect(button: &NSPopUpButton, devices: &[DeviceInfo], selected: Option<&str>) {
     button.removeAllItems();
-    button.addItemWithTitle(ns_string!("No Redirect"));
+    button.addItemWithTitle(ns_string!("Inherit"));
     for device in devices {
         button.addItemWithTitle(&NSString::from_str(&device.name));
     }
@@ -1431,6 +1496,7 @@ fn is_popup_tag(tag: isize) -> bool {
         TAG_OUTPUT_DEVICE | TAG_INPUT_DEVICE | TAG_ALERTS_DEVICE | TAG_EQ_PRESET
     ) || (TAG_APP_REDIRECT..TAG_APP_FAVORITE).contains(&tag)
         || (TAG_APP_EQ_PRESET..TAG_APP_EQ_BAND).contains(&tag)
+        || (TAG_APP_INPUT..TAG_APP_INPUT + 1000).contains(&tag)
 }
 
 fn raise_alert(alert: &NSAlert) {

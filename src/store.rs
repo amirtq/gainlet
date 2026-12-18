@@ -11,8 +11,12 @@ pub struct AppPref {
     pub name: String,
     #[serde(default = "unity")]
     pub gain: f32,
+    /// Output device UID. `None` follows the system output.
     #[serde(default)]
     pub redirect: Option<String>,
+    /// Input device UID. `None` follows the system input.
+    #[serde(default)]
+    pub input_redirect: Option<String>,
     #[serde(default)]
     pub favorite: bool,
     /// Follow the general equalizer. Turning this off keeps `eq` for later.
@@ -36,6 +40,7 @@ impl Default for AppPref {
             name: String::new(),
             gain: 1.0,
             redirect: None,
+            input_redirect: None,
             favorite: false,
             eq_inherit: true,
             eq: EqCurve::normal(),
@@ -58,12 +63,16 @@ impl AppPref {
 
     /// The user changed this app, so it stays in the list across launches.
     pub fn is_explicit(&self) -> bool {
-        self.favorite || !self.eq_inherit || self.has_own_processing()
+        self.favorite
+            || !self.eq_inherit
+            || self.has_own_processing()
+            || self.input_redirect.is_some()
     }
 
     fn is_stored_default(&self) -> bool {
         (self.gain - 1.0).abs() <= 0.01
             && self.redirect.is_none()
+            && self.input_redirect.is_none()
             && !self.favorite
             && self.eq_inherit
             && self.eq.is_normal()

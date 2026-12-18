@@ -17,8 +17,10 @@ pub struct AppRow {
     pub playing: bool,
     /// Linear gain. `1.0` is unity, `1.5` is +50%, `0.0` is silence.
     pub gain: f32,
-    /// Output device UID, or `None` to follow the system output.
+    /// Output device UID, or `None` to inherit the system output.
     pub redirect: Option<String>,
+    /// Input device UID, or `None` to inherit the system input.
+    pub input_redirect: Option<String>,
     pub favorite: bool,
     /// A process tap is live for this app.
     pub captured: bool,

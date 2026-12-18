@@ -215,6 +215,13 @@ impl Engine {
         self.publish();
     }
 
+    pub fn set_app_input(&mut self, key: &str, device: Option<String>) {
+        let mut pref = self.pref_named(key);
+        pref.input_redirect = device.filter(|uid| !uid.is_empty());
+        self.write_pref(key, pref);
+        self.publish();
+    }
+
     pub fn set_general_preset(&mut self, id: &str) {
         let Some(eq) = EqCurve::from_preset(id) else {
             return;
@@ -603,6 +610,7 @@ impl Engine {
             playing,
             gain: pref.gain,
             redirect: pref.redirect.clone(),
+            input_redirect: pref.input_redirect.clone(),
             favorite: pref.favorite,
             captured: self.running.contains_key(key),
             eq_inherit: pref.eq_inherit,
