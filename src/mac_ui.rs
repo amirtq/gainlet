@@ -328,7 +328,7 @@ impl Controller {
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
                 NSWindow::alloc(mtm),
-                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(740.0, 560.0)),
+                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(980.0, 600.0)),
                 style,
                 NSBackingStoreType::Buffered,
                 false,
@@ -875,6 +875,10 @@ impl Controller {
             let name = body_label(mtm, &app.name);
             pin_width(&name, 130.0);
             let slider = slider(mtm, 0.0, 150.0, TAG_APP_GAIN + index as isize, target);
+            slider
+                .widthAnchor()
+                .constraintGreaterThanOrEqualToConstant(160.0)
+                .setActive(true);
             let percent = percent_label(mtm);
             let redirect = device_popup(mtm, TAG_APP_REDIRECT + index as isize, target);
             let input_redirect = device_popup(mtm, TAG_APP_INPUT + index as isize, target);
