@@ -262,7 +262,7 @@ fn download(url: &str) -> Result<PathBuf, String> {
 
 fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(180))
+        .timeout(Duration::from_secs(20))
         .build()
 }
 

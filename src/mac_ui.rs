@@ -8,10 +8,10 @@ use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor,
     NSControl, NSEvent, NSFont, NSLayoutAttribute, NSLayoutConstraintOrientation,
-    NSLayoutPriorityDefaultLow, NSLayoutPriorityRequired, NSPopUpButton, NSScreen, NSScrollView,
-    NSSlider, NSStackView, NSStackViewDistribution, NSStackViewGravity, NSStatusWindowLevel,
-    NSTextAlignment, NSTextField, NSUserInterfaceLayoutOrientation, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
+    NSLayoutPriorityDefaultLow, NSLayoutPriorityRequired, NSPopUpButton, NSPopUpMenuWindowLevel,
+    NSScreen, NSScrollView, NSSlider, NSStackView, NSStackViewDistribution, NSStackViewGravity,
+    NSStatusWindowLevel, NSTextAlignment, NSTextField, NSUserInterfaceLayoutOrientation, NSView,
+    NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
     MainThreadMarker, NSEdgeInsets, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
@@ -366,7 +366,6 @@ impl Controller {
             updater.check_if_due();
             updater.poll();
         }
-        self.present_notice();
         let install = {
             let mut updater = self.ivars().updater.borrow_mut();
             updater.poll();
@@ -395,6 +394,8 @@ impl Controller {
                 self.show();
             }
         }
+        self.sync();
+        self.present_notice();
         self.sync();
     }
 
@@ -602,6 +603,7 @@ impl Controller {
         ));
         alert.addButtonWithTitle(ns_string!("Update"));
         alert.addButtonWithTitle(ns_string!("Later"));
+        raise_alert(&alert);
         alert.runModal() == 1000
     }
 
@@ -610,6 +612,7 @@ impl Controller {
         alert.setMessageText(&NSString::from_str(title));
         alert.setInformativeText(&NSString::from_str(body));
         alert.addButtonWithTitle(ns_string!("OK"));
+        raise_alert(&alert);
         alert.runModal();
     }
 
@@ -930,6 +933,12 @@ fn is_popup_tag(tag: isize) -> bool {
         tag,
         TAG_OUTPUT_DEVICE | TAG_INPUT_DEVICE | TAG_ALERTS_DEVICE
     ) || (TAG_APP_REDIRECT..TAG_APP_FAVORITE).contains(&tag)
+}
+
+fn raise_alert(alert: &NSAlert) {
+    let panel = alert.window();
+    panel.setLevel(NSPopUpMenuWindowLevel);
+    panel.orderFrontRegardless();
 }
 
 fn device_id(devices: &[DeviceInfo], index: isize) -> Option<u32> {
